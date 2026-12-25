@@ -1,0 +1,102 @@
+{
+  "schemaVersion": "0.1",
+  "id": "cyprus-eastern-med-10s",
+  "title": "Cyprus in the eastern Mediterranean",
+  "canvas": {
+    "preset": "9:16",
+    "fps": 30,
+    "durationSeconds": 10,
+    "background": "theme"
+  },
+  "theme": "editorial-dark",
+  "camera": {
+    "keyframes": [
+      {
+        "t": 0,
+        "look": {
+          "center": [33.0, 34.8],
+          "zoom": 5.4,
+          "bearing": 0,
+          "pitch": 0
+        }
+      },
+      {
+        "t": 2.5,
+        "easing": "easeInOut",
+        "look": {
+          "fit": {
+            "regions": ["CY"],
+            "padding": { "top": 220, "right": 80, "bottom": 280, "left": 80 },
+            "maxZoom": 8.5
+          }
+        }
+      },
+      {
+        "t": 7.0,
+        "easing": "easeInOut",
+        "look": {
+          "fit": {
+            "regions": ["CY"],
+            "padding": { "top": 220, "right": 80, "bottom": 280, "left": 80 },
+            "maxZoom": 8.5
+          }
+        }
+      },
+      {
+        "t": 10.0,
+        "easing": "easeInOut",
+        "look": {
+          "center": [33.4, 34.9],
+          "zoom": 6.2,
+          "bearing": 0,
+          "pitch": 0
+        }
+      }
+    ]
+  },
+  "layers": [
+    {
+      "type": "regionHighlight",
+      "id": "highlight-cy",
+      "regions": ["CY"],
+      "window": { "start": 2.2, "end": 10.0 },
+      "dim": { "opacity": 0.58 },
+      "fill": { "opacity": 0.35 },
+      "stroke": { "width": 2.5 },
+      "fadeIn": 0.45,
+      "fadeOut": 0.0
+    },
+    {
+      "type": "trace",
+      "id": "trace-cy-border",
+      "window": { "start": 3.0, "end": 10.0 },
+      "drawDuration": 2.5,
+      "easing": "easeInOut",
+      "source": { "kind": "regionBorder", "region": "CY" },
+      "stroke": { "width": 3.5 }
+    },
+    {
+      "type": "callout",
+      "id": "pin-cyprus",
+      "window": { "start": 5.2, "end": 9.4 },
+      "anchor": { "region": "CY", "at": "labelPoint" },
+      "title": "Cyprus",
+      "subtitle": "Eastern Mediterranean",
+      "placement": "above"
+    },
+    {
+      "type": "inset",
+      "id": "inset-cy",
+      "window": { "start": 6.8, "end": 10.0 },
+      "frame": { "x": 0.08, "y": 0.62, "width": 0.38, "height": 0.22 },
+      "look": {
+        "fit": {
+          "regions": ["Cyprus"],
+          "padding": 24,
+          "maxZoom": 9
+        }
+      },
+      "regions": ["Cyprus"]
+    }
+  ]
+}

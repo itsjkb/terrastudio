@@ -1,0 +1,94 @@
+export { formatPath, TerraStudioError } from "./errors.js";
+export type { ErrorCode, ValidationIssue } from "./errors.js";
+
+export {
+  angularDiff,
+  clampMercatorY,
+  computeInsetRect,
+  computeWindowOpacity,
+  DEFAULT_FIT_PADDING,
+  evaluateEasing,
+  INSET_DEFAULT_PADDING,
+  lngLatToMercator,
+  MAX_MERCATOR_LAT,
+  mercatorToLngLat,
+  mod360,
+  normalizeBearing,
+  normalizePadding,
+  parseHexColor,
+  PRESET_DIMS,
+  shortestArcDelta,
+  viewportMinZoom,
+} from "./math.js";
+export type { CanvasPresetName, EasingName, InsetPixelRect, PaddingTRBL } from "./math.js";
+
+export {
+  BasemapRef,
+  CalloutLayer,
+  CameraKeyframe,
+  CameraLook,
+  CameraLookExplicit,
+  CameraLookFit,
+  CanvasPreset,
+  Easing,
+  FiniteNumber,
+  HexColor,
+  InsetLayer,
+  InsetTrace,
+  LngLat,
+  LocalAssetPath,
+  RegionHighlightLayer,
+  RegionRef,
+  SceneV0,
+  SceneV0Base,
+  SlugId,
+  ThemeId,
+  TimeWindow,
+  TraceLayer,
+  TraceSource,
+  TraceStroke,
+} from "./schema.js";
+export type {
+  CameraLookType,
+  RegionHighlightLayerType,
+  RegionRefType,
+  SceneLayerType,
+  SceneV0Type,
+} from "./schema.js";
+
+export { buildRegionLookup, resolveRegionRef } from "./resolver.js";
+export type { RegionLookup, ResolveRegionResult } from "./resolver.js";
+
+export { resolveFitCamera } from "./fit.js";
+export type { FitResolutionResult, ResolvedCameraPose } from "./fit.js";
+
+export {
+  M1_SUPPORTED_LAYER_TYPES,
+  M1_SUPPORTED_THEMES,
+  resolveBasemapPath,
+  THEME_REGION_DEFAULTS,
+  validateScene,
+} from "./validate.js";
+export type {
+  BasemapKind,
+  ResolvedKeyframe,
+  ResolvedRegionEntry,
+  ResolvedRegionHighlightLayer,
+  ResolvedScene,
+  ThemeRegionDefaults,
+  ValidateSceneOptions,
+  ValidateSceneResult,
+  ValidateSummary,
+} from "./validate.js";
+
+export { createClock } from "./clock.js";
+export type {
+  CalloutState,
+  CameraState,
+  ClockCore,
+  FrameState,
+  InsetState,
+  RegionLayerState,
+  Seconds,
+  TraceLayerState,
+} from "./clock.js";

@@ -594,7 +594,8 @@ Validation executes in strict document walk order (`schemaVersion` → schema st
 | Failing constraint | Emitted code (never also `SCHEMA_INVALID`) |
 | --- | --- |
 | Unreadable scene file / invalid JSON syntax | `SCENE_READ_FAILED` / `SCENE_JSON_INVALID` |
-| `schemaVersion !== "0.1"` | `SCHEMA_VERSION_UNSUPPORTED` |
+| `schemaVersion` present and `!== "0.1"` | `SCHEMA_VERSION_UNSUPPORTED` |
+| Missing `schemaVersion` | `SCHEMA_INVALID` |
 | `Math.round(durationSeconds * fps) < 1` | `DURATION_TOO_SHORT` |
 | `camera.keyframes[0].t !== 0` | `CAMERA_MISSING_T0` |
 | `camera.keyframes[i].t <= camera.keyframes[i - 1].t` | `CAMERA_TIME_ORDER` |
@@ -605,6 +606,8 @@ Validation executes in strict document walk order (`schemaVersion` → schema st
 | Inset `x < 0`, `y < 0`, `x + width > 1`, or `y + height > 1` | `INSET_FRAME_OVERFLOW` |
 | Inset edge-rounded `widthPx < 1` or `heightPx < 1` | `INSET_FRAME_TOO_SMALL` |
 | Layer `type` not yet implemented in current milestone build | `LAYER_TYPE_UNSUPPORTED` |
+| `theme` not yet implemented in current milestone build (M1 rejects non-`editorial-dark`) | `THEME_UNSUPPORTED` |
+| `tiles.basemap` PMTiles not yet implemented in current milestone build (M1 rejects `tiles.basemap`) | `BASEMAP_UNSUPPORTED` |
 | All other structural, type, unknown-key, `FiniteNumber`, `HexColor`, `SlugId`, `URI scheme`, `min(1)`, `width <= 0`, `end < start`, `durationSeconds <= 0` or `> 120` failures | `SCHEMA_INVALID` |
 
 **Exact cascade-suppression rules (exhaustive):**
@@ -944,7 +947,7 @@ Admin-1 (states, provinces) is **Milestone 2+**. v0 region refs that need admin-
 | `USAGE_INVALID` | Invalid CLI flags, missing required arguments, invalid `--gl` value, or non-numeric `--at` timestamp (exit `2`) |
 | `SCENE_READ_FAILED` | Scene file cannot be opened or read from disk |
 | `SCENE_JSON_INVALID` | Scene file is not valid JSON |
-| `SCHEMA_VERSION_UNSUPPORTED` | `schemaVersion` not `"0.1"` (halts all further validation) |
+| `SCHEMA_VERSION_UNSUPPORTED` | `schemaVersion` present and not `"0.1"` (halts all further validation; missing `schemaVersion` emits `SCHEMA_INVALID`) |
 | `SCHEMA_INVALID` | Zod structural, type, unknown-key, `FiniteNumber`, `HexColor`, `SlugId`, URI-scheme, `min(1)`, `width <= 0`, `end < start`, or `durationSeconds <= 0` / `> 120` failure; includes `path` |
 | `DURATION_TOO_SHORT` | `Math.round(canvas.durationSeconds * canvas.fps) < 1` (0-frame scene) |
 | `CAMERA_MISSING_T0` | No keyframe at `t = 0` |
@@ -954,6 +957,8 @@ Admin-1 (states, provinces) is **Milestone 2+**. v0 region refs that need admin-
 | `TIME_OUT_OF_RANGE` | Keyframe, layer window, `seek(t)`, or CLI `--at` timestamp outside `[0, durationSeconds]` |
 | `TRACE_DRAW_DURATION_EXCEEDS_WINDOW` | `trace.drawDuration > window.end - window.start` |
 | `LAYER_TYPE_UNSUPPORTED` | Valid v0 layer type not yet implemented in this milestone build (M1: `trace`, `callout`, `inset`; M2: `inset`) |
+| `THEME_UNSUPPORTED` | Valid v0 theme not yet implemented in this milestone build (M1 rejects non-`editorial-dark` themes) |
+| `BASEMAP_UNSUPPORTED` | Valid v0 `tiles.basemap` PMTiles not yet implemented in this milestone build (M1 rejects `tiles.basemap` until M3 adds PMTiles + auto OSM attribution) |
 | `REGION_UNKNOWN` | No feature for the ref |
 | `REGION_AMBIGUOUS` | Alias maps to more than one feature |
 | `REGION_ADMIN_LEVEL_UNSUPPORTED` | Admin-1 requested in v0 |
@@ -1181,7 +1186,7 @@ Each milestone is **verifiable**. “Done” means the checks pass, not that the
 In:
 
 - npm workspaces monorepo (`@terrastudio/core`, `@terrastudio/driver`, `@terrastudio/cli`, `@terrastudio/data`)
-- Full §6.1 Zod schema with `FiniteNumber`, `HexColor`, cascade-suppression rules, and `LAYER_TYPE_UNSUPPORTED` for unimplemented layer types (`trace`, `callout`, `inset`)
+- Full §6.1 Zod schema with `FiniteNumber`, `HexColor`, cascade-suppression rules, `LAYER_TYPE_UNSUPPORTED` for unimplemented layer types (`trace`, `callout`, `inset`), `THEME_UNSUPPORTED` for non-`editorial-dark` themes, and `BASEMAP_UNSUPPORTED` for `tiles.basemap` until M3 adds PMTiles rendering + auto OSM attribution
 - Natural Earth 1:10m Admin-0 (`5.1.1`) TopoJSON + lightweight metadata index (ISO alpha-2 / alpha-3, precomputed bboxes, `crossesAntimeridian`, point-in-polygon verified `labelPoint` / `centroid`)
 - Bundled Natural Earth 1:10m editorial basemap + pinned local Noto Sans fonts (`500`/`600`/`700`) and local MapLibre glyphs
 - Clock `seek` for camera (scale-weighted Mercator interpolation, bearing normalization to `(-180, 180]`, vertical Mercator clamp) + highlight opacity / dim (half-open/closed window and zero-width rules)

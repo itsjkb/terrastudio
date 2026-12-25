@@ -1,0 +1,9 @@
+{
+  "files": [],
+  "references": [
+    { "path": "./packages/data" },
+    { "path": "./packages/core" },
+    { "path": "./packages/driver" },
+    { "path": "./packages/cli" }
+  ]
+}

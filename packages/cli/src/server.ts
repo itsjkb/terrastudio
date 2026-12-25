@@ -1,0 +1,223 @@
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { getBundledAssetPaths } from "@terrastudio/data";
+import { build as esbuild } from "esbuild";
+
+export interface FaultResponse {
+  status: number;
+  body?: string;
+  contentType?: string;
+}
+
+export interface LoopbackServerOptions {
+  width: number;
+  height: number;
+  background: "theme" | "transparent";
+  faultInjector?: (pathname: string) => FaultResponse | null;
+  onRequest?: (pathname: string) => void;
+}
+
+export interface LoopbackAssetServer {
+  readonly origin: string;
+  readonly port: number;
+  close(): Promise<void>;
+}
+
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".geojson": "application/json; charset=utf-8",
+  ".pbf": "application/x-protobuf",
+  ".woff2": "font/woff2",
+  ".png": "image/png",
+  ".txt": "text/plain; charset=utf-8",
+};
+
+let cachedDriverBundle: string | null = null;
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+function findUp(startDir: string, relativeTarget: string): string {
+  let dir = path.resolve(startDir);
+  for (;;) {
+    const candidate = path.join(dir, relativeTarget);
+    if (fs.existsSync(candidate)) return candidate;
+    const parent = path.dirname(dir);
+    if (parent === dir) {
+      throw new Error(`Could not locate "${relativeTarget}" upward from "${startDir}"`);
+    }
+    dir = parent;
+  }
+}
+
+async function getDriverCaptureBundle(): Promise<string> {
+  if (cachedDriverBundle) return cachedDriverBundle;
+
+  // L4: Always bundle from built dist/ so browser and Node run the exact same compiled code
+  const driverPkgDir = findUp(__dirname, path.join("node_modules", "@terrastudio", "driver"));
+  const jsEntry = path.join(driverPkgDir, "dist", "capture-page.js");
+  if (!fs.existsSync(jsEntry)) {
+    throw new Error(
+      `Missing built @terrastudio/driver bundle at "${jsEntry}". Run \`npm run build\` first.`,
+    );
+  }
+
+  const result = await esbuild({
+    entryPoints: [jsEntry],
+    bundle: true,
+    write: false,
+    format: "esm",
+    platform: "browser",
+    target: "es2022",
+    external: ["maplibre-gl"],
+  });
+
+  if (!result.outputFiles || result.outputFiles.length === 0) {
+    throw new Error("Failed to bundle @terrastudio/driver capture page");
+  }
+  cachedDriverBundle = result.outputFiles[0].text;
+  return cachedDriverBundle;
+}
+
+function getMapLibreDistDir(): string {
+  return findUp(__dirname, path.join("node_modules", "maplibre-gl", "dist"));
+}
+
+function renderCaptureHtml(opts: LoopbackServerOptions): string {
+  const bgStyle = opts.background === "transparent" ? "transparent" : "#000000";
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>TerraStudio Capture</title>
+  <link rel="stylesheet" href="/assets/fonts/fonts.css" />
+  <link rel="stylesheet" href="/vendor/maplibre-gl.css" />
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: ${opts.width}px;
+      height: ${opts.height}px;
+      overflow: hidden;
+      background: ${bgStyle};
+    }
+    #map {
+      position: relative;
+      width: ${opts.width}px;
+      height: ${opts.height}px;
+      background: ${bgStyle};
+    }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+  <script src="/vendor/maplibre-gl.js"></script>
+  <script type="module" src="/driver/capture-page.js"></script>
+</body>
+</html>`;
+}
+
+export async function startLoopbackAssetServer(
+  options: LoopbackServerOptions,
+): Promise<LoopbackAssetServer> {
+  const assetsDir = path.resolve(getBundledAssetPaths().assetsDir);
+  const maplibreDistDir = getMapLibreDistDir();
+  const driverBundle = await getDriverCaptureBundle();
+  const indexHtml = renderCaptureHtml(options);
+
+  const server = http.createServer((req, res) => {
+    const rawUrl = req.url ?? "/";
+    let pathname: string;
+    try {
+      pathname = decodeURIComponent(new URL(rawUrl, "http://127.0.0.1").pathname);
+    } catch {
+      res.writeHead(400, { "Content-Type": "text/plain" });
+      res.end("Bad request");
+      return;
+    }
+
+    options.onRequest?.(pathname);
+
+    if (options.faultInjector) {
+      const fault = options.faultInjector(pathname);
+      if (fault) {
+        res.writeHead(fault.status, {
+          "Content-Type": fault.contentType ?? "text/plain; charset=utf-8",
+        });
+        res.end(fault.body ?? `Injected fault ${fault.status} for ${pathname}`);
+        return;
+      }
+    }
+
+    if (pathname === "/" || pathname === "/index.html") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(indexHtml);
+      return;
+    }
+
+    if (pathname === "/driver/capture-page.js") {
+      res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
+      res.end(driverBundle);
+      return;
+    }
+
+    if (pathname === "/vendor/maplibre-gl.js" || pathname === "/vendor/maplibre-gl.css") {
+      const fileName = path.basename(pathname);
+      const filePath = path.join(maplibreDistDir, fileName);
+      if (!fs.existsSync(filePath)) {
+        res.writeHead(404);
+        res.end("Not found");
+        return;
+      }
+      const ext = path.extname(filePath).toLowerCase();
+      res.writeHead(200, { "Content-Type": MIME_TYPES[ext] ?? "application/octet-stream" });
+      fs.createReadStream(filePath).pipe(res);
+      return;
+    }
+
+    if (pathname.startsWith("/assets/")) {
+      const rel = pathname.slice("/assets/".length);
+      const target = path.resolve(assetsDir, rel);
+      if (!target.startsWith(assetsDir + path.sep) && target !== assetsDir) {
+        res.writeHead(403);
+        res.end("Forbidden");
+        return;
+      }
+      if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+        res.writeHead(404);
+        res.end("Not found");
+        return;
+      }
+      const ext = path.extname(target).toLowerCase();
+      res.writeHead(200, { "Content-Type": MIME_TYPES[ext] ?? "application/octet-stream" });
+      fs.createReadStream(target).pipe(res);
+      return;
+    }
+
+    res.writeHead(404);
+    res.end("Not found");
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+
+  const addr = server.address();
+  if (!addr || typeof addr === "string") {
+    throw new Error("Failed to bind loopback asset server");
+  }
+
+  return {
+    origin: `http://127.0.0.1:${addr.port}`,
+    port: addr.port,
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      }),
+  };
+}
