@@ -130,8 +130,8 @@ interface FrameState {
 
 1. `seek(t)` is a **pure function** of the resolved scene and `t`. Same inputs, same `FrameState`.
 2. Interpolation uses the scene’s easing names (`linear`, `easeIn`, `easeOut`, `easeInOut`). No spring physics, no MapLibre camera animations (`flyTo`, `easeTo`, `panTo`).
-3. Camera keyframes are evaluated in **map space** (lng, lat, zoom, bearing, pitch), then applied with `map.jumpTo`.
-4. Overlay progress (trace dash, highlight opacity, pin scale) is evaluated in the clock, then written onto MapLibre sources / paint properties / overlay elements.
+3. Camera keyframes interpolate in **Web Mercator / scale-aware map space** (normalized Mercator `(x, y)` weighted by zoom scale, `zoom`, shortest-arc `bearing`, and `pitch`), then convert back to `[lng, lat]` for `map.jumpTo`. Linear raw-degree `(lng, lat)` interpolation alongside zoom changes causes visible drift and is not used.
+4. Overlay progress (cumulative-length trimmed trace geometry, highlight/callout/inset opacity, pin projection inputs) is evaluated in the clock, then written onto MapLibre sources / paint properties / overlay elements.
 5. **Locked capture convention:** `frameCount = round(durationSeconds * fps)`. Frame `i` (`i = 0 .. frameCount - 1`) is at `t = i / fps`. A 10.0 s scene at 30 fps is 300 frames, `i = 0..299`, last encoded frame at `t = 9.9666…`. `seek(durationSeconds)` remains valid for snapshot QA and holds the end pose. Keyframes at `t = durationSeconds` define that end pose; the last encoded frame interpolates to just before it, which is the usual 300-frame / 10-second contract.
 
 The clock must be unit-testable in Node with no browser: given a fixture scene and a list of times, snapshot `FrameState` JSON.
@@ -151,6 +151,15 @@ For each frame `i`:
 5. Capture the canvas (and overlay) to a PNG
 
 `jumpTo` is mandatory. Any MapLibre method that schedules a transition over wall-clock time is a spec violation.
+
+#### MapLibre initialization contract (zero internal transitions)
+
+`jumpTo` alone is not enough to eliminate wall-clock state in MapLibre GL JS: symbols cross-fade over `300` ms and style paint properties animate by default. Every capture map instance (main and insets) must be initialized with:
+
+- `fadeDuration: 0` (disables wall-clock label/symbol cross-fade)
+- `style.transition = { duration: 0, delay: 0 }` (disables default paint transitions on style updates)
+- `interactive: false`, `trackResize: false`, `attributionControl: false` (attribution is rendered deterministically by TerraStudio when required)
+- `canvasContextAttributes: { preserveDrawingBuffer: true, alpha: true }` (MapLibre GL JS v5+; top-level `preserveDrawingBuffer: true` on v4) so readback matches the settled frame and transparent overlays preserve alpha
 
 #### Deterministic tile / style settle
 
@@ -173,7 +182,7 @@ Implementation notes that Milestone 1 must honor:
 - Do not treat network-idle as settle. Vector tiles still need worker decode, tessellation, and symbol placement after the bytes arrive.
 - Local PMTiles / file tiles make fetch fast; worker and placement time remain. The predicate still waits on tiles and idle.
 - A settle timeout is a **hard error** (`SETTLE_TIMEOUT`), not a captured half-drawn frame.
-- Capture uses `preserveDrawingBuffer: true` (or an equivalent readback path) so the PNG matches the settled frame.
+- Transparent overlay capture (`background: "transparent"`) uses transparent page CSS, omits opaque background layers in the style, captures with `omitBackground: true` in headless Chromium, and accounts for premultiplied WebGL alpha so semi-transparent strokes and dim masks do not composite with dark fringes.
 
 Because time comes from the frame index, a slow GPU or a busy CI runner changes **how long** a render takes, never **what** a frame looks like.
 
@@ -222,6 +231,10 @@ Scenes are JSON documents. TypeScript types and a Zod schema are the source of t
 
 ```ts
 import { z } from "zod";
+
+const SlugId = z.string().regex(/^[a-zA-Z0-9_-]+$/, {
+  message: "id must contain only ASCII letters, digits, hyphens, and underscores",
+});
 
 const LngLat = z.tuple([z.number().gte(-180).lte(180), z.number().gte(-90).lte(90)]);
 
@@ -283,7 +296,7 @@ const TimeWindow = z.object({
 
 const RegionHighlightLayer = z.object({
   type: z.literal("regionHighlight"),
-  id: z.string().min(1),
+  id: SlugId,
   regions: z.array(RegionRef).min(1),
   window: TimeWindow,
   dim: z.object({
@@ -302,34 +315,46 @@ const RegionHighlightLayer = z.object({
   fadeOut: z.number().gte(0).default(0.3),
 });
 
+const TraceSource = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("regionBorder"),
+    region: RegionRef,
+  }),
+  z.object({
+    kind: z.literal("route"),
+    coordinates: z.array(LngLat).min(2),
+  }),
+  z.object({
+    kind: z.literal("geojson"),
+    path: z.string().min(1), // local LineString / MultiLineString
+  }),
+]);
+
+const TraceStroke = z.object({
+  color: z.string().optional(),
+  width: z.number().positive().optional(),
+});
+
 const TraceLayer = z.object({
   type: z.literal("trace"),
-  id: z.string().min(1),
-  window: TimeWindow,
+  id: SlugId,
+  window: TimeWindow, // visibility window [start, end]
+  drawDuration: z.number().gte(0).optional(), // seconds to draw 0→100%; defaults to window.end - window.start
   easing: Easing.optional(),
-  source: z.discriminatedUnion("kind", [
-    z.object({
-      kind: z.literal("regionBorder"),
-      region: RegionRef,
-    }),
-    z.object({
-      kind: z.literal("route"),
-      coordinates: z.array(LngLat).min(2),
-    }),
-    z.object({
-      kind: z.literal("geojson"),
-      path: z.string().min(1), // local LineString / MultiLineString
-    }),
-  ]),
-  stroke: z.object({
-    color: z.string().optional(),
-    width: z.number().positive().optional(),
-  }).optional(),
+  source: TraceSource,
+  stroke: TraceStroke.optional(),
+  fadeOut: z.number().gte(0).default(0),
+});
+
+const InsetTrace = z.object({
+  id: SlugId,
+  source: TraceSource,
+  stroke: TraceStroke.optional(),
 });
 
 const CalloutLayer = z.object({
   type: z.literal("callout"),
-  id: z.string().min(1),
+  id: SlugId,
   window: TimeWindow,
   anchor: z.union([
     z.object({ lngLat: LngLat }),
@@ -338,11 +363,13 @@ const CalloutLayer = z.object({
   title: z.string().min(1),
   subtitle: z.string().optional(),
   placement: z.enum(["above", "below", "left", "right"]).default("above"),
+  fadeIn: z.number().gte(0).default(0.2),
+  fadeOut: z.number().gte(0).default(0.2),
 });
 
 const InsetLayer = z.object({
   type: z.literal("inset"),
-  id: z.string().min(1),
+  id: SlugId,
   window: TimeWindow,
   frame: z.object({
     // Normalized canvas coordinates, origin top-left, units 0–1
@@ -350,15 +377,19 @@ const InsetLayer = z.object({
     y: z.number().gte(0).lte(1),
     width: z.number().gt(0).lte(1),
     height: z.number().gt(0).lte(1),
+  }).refine((f) => f.x + f.width <= 1 && f.y + f.height <= 1, {
+    message: "inset frame must stay within [0, 1] canvas bounds",
   }),
   look: CameraLook, // static in v0; inset camera keyframes are post-v0
   regions: z.array(RegionRef).optional(),
-  traces: z.array(TraceLayer.omit({ window: true })).optional(),
+  traces: z.array(InsetTrace).optional(), // static 100% traces in v0
+  fadeIn: z.number().gte(0).default(0.3),
+  fadeOut: z.number().gte(0).default(0.3),
 });
 
 const SceneV0 = z.object({
   schemaVersion: z.literal("0.1"),
-  id: z.string().min(1),
+  id: SlugId,
   title: z.string().optional(),
   canvas: z.object({
     preset: CanvasPreset,
@@ -382,7 +413,7 @@ const SceneV0 = z.object({
 }).strict();
 ```
 
-The Zod above is the intended contract. Nested objects in the snippet omit `.strict()` for readability; the implementation applies strict parsing to every object. Milestone 1 may land a subset of layer types (see §10) and must keep this schema.
+The Zod above is the intended contract. Nested objects in the snippet omit `.strict()` for readability; the implementation applies strict parsing to every object. Validation inspects `schemaVersion` **before** running `SceneV0.parse` so unknown versions always report `SCHEMA_VERSION_UNSUPPORTED` instead of generic `SCHEMA_INVALID`. On any fading layer (`regionHighlight`, `trace`, `callout`, `inset`), if `fadeIn + fadeOut` exceeds `window.end - window.start`, both fade spans are scaled down proportionally to fit the window cleanly rather than clamping to negative durations. Milestone 1 may land a subset of layer types (see §10) and must keep this schema.
 
 ### 6.2 Canvas presets
 
@@ -413,9 +444,9 @@ Basemap styling is cartographic and quiet: land, water, admin boundaries at low 
 
 - At least one keyframe. Times must be strictly increasing and lie in `[0, durationSeconds]`.
 - The first keyframe should be at `t = 0`. If it is not, validation fails (`CAMERA_MISSING_T0`) so the opening frame is defined.
-- Between keyframes, the clock interpolates `center` (lng/lat), `zoom`, `bearing`, and `pitch` with the destination keyframe’s easing.
-- `look.fit` is resolved **once** at validate/resolve time: union the region bounding boxes (or a tighter oriented box if Milestone 2 adds it), apply padding, and convert to `center` + `zoom` with MapLibre’s camera-for-bounds math at the scene’s canvas size. The resolved camera is stored in the resolved scene so `seek` never re-queries geometry.
-- Antimeridian: bounding boxes that cross ±180° must be handled or rejected with `FIT_ANTIMERIDIAN` until a correct fitter lands. Silent wrong zooms are unacceptable.
+- Between keyframes, the clock interpolates normalized Web Mercator `(x, y)` weighted by zoom scale, `zoom`, shortest-arc `bearing` (modulo 360°), and `pitch` with the destination keyframe’s easing, then projects back to `[lng, lat]`.
+- `look.fit` is resolved **once** at validate/resolve time in **pure Node/TS** (implementing Web Mercator bounds-to-camera math directly in `core` rather than calling a browser MapLibre `map.cameraForBounds()` instance, so `validate` never launches Chromium). It unions the region bounding boxes (rotating corners when `bearing !== 0`), applies padding in output pixels at the scene’s canvas preset size, respects `maxZoom`, and stores the resolved `center` + `zoom` so `seek` never re-queries geometry.
+- Antimeridian: bounding boxes or camera spans that cross ±180° must be handled explicitly or rejected with `FIT_ANTIMERIDIAN` until a correct fitter lands. Silent wrong zooms or wraparound spins are unacceptable.
 
 v0 camera motion is 2D editorial: `pitch` defaults to `0`. Non-zero pitch is accepted by the schema so scenes do not need a version bump later, but Milestone 1–3 treat pitch as optional and may warn `PITCH_EXPERIMENTAL`.
 
@@ -423,15 +454,17 @@ v0 camera motion is 2D editorial: `pitch` defaults to `0`. Non-zero pitch is acc
 
 A `regionHighlight` layer:
 
-1. Resolves each region ref to a polygon / multipolygon.
+1. Resolves each region ref to a polygon / multipolygon and **deduplicates** resolved features within the layer so duplicate refs (e.g. an ISO code and its alias) never double-paint fill opacity.
 2. Draws fill + stroke on the named regions.
-3. Dims everything else with a world-covering mask (world polygon with region holes, or an equivalent MapLibre fill). Dim opacity animates with `fadeIn` / `fadeOut` inside `window`.
+3. Dims everything else with a world-covering mask (world polygon with region holes, or an equivalent MapLibre fill). Dim, fill, and stroke opacity animate with `fadeIn` / `fadeOut` inside `window`.
 
-Multiple highlight layers may overlap in time; later layers in `layers` paint above earlier ones. Duplicate layer `id`s fail validation (`DUPLICATE_LAYER_ID`).
+Multiple highlight layers may overlap in time; later layers in `layers` paint above earlier ones. Note that two overlapping `regionHighlight` layers with `dim` enabled will compound their dim masks in painter’s order; authors wanting multiple simultaneous highlighted regions under one dim mask should list them in a single `regionHighlight.regions` array. Duplicate layer `id`s fail validation (`DUPLICATE_LAYER_ID`).
 
 ### 6.6 Animated route and border traces
 
-A `trace` layer draws a stroke that grows from 0% to 100% of line length across `window`, using `line-progress` or a clock-driven dash / trim. Progress is a function of `seek` time only.
+A `trace` layer is visible across `window` (`[start, end]`) and grows from 0% to 100% of total line length over `drawDuration` seconds starting at `window.start` (defaulting to `window.end - window.start`). If `drawDuration` is shorter than `window.end - window.start`, the completed trace holds at 100% until `window.end` (fading out over `fadeOut` if non-zero).
+
+Progress is evaluated in `ClockCore` by slicing the resolved `LineString` / `MultiLineString` geometry at cumulative length—rather than relying on MapLibre’s `line-progress` / `line-gradient`—so sequential multi-ring tracing works deterministically, composes with dashed strokes, and stays unit-testable without WebGL.
 
 | `source.kind` | Geometry |
 | --- | --- |
@@ -443,7 +476,7 @@ Multi-part borders trace in a deterministic ring order (dataset order, then ring
 
 ### 6.7 Callout pins
 
-A `callout` is a pin at a lng/lat or at a region’s label point / centroid, plus a title and optional subtitle. Placement is screen-relative to the pin. v0 callouts are HTML/SVG overlays positioned by projecting lng/lat through the current camera **after** `jumpTo`, so they stay locked to the map without MapLibre marker animation.
+A `callout` is a pin at a lng/lat or at a region’s label point / centroid, plus a title and optional subtitle. Placement is screen-relative to the pin, and visibility animates with `fadeIn` / `fadeOut` inside `window`. v0 callouts are HTML/SVG overlays positioned by projecting lng/lat through the current camera **after** `jumpTo`, so they stay locked to the map without MapLibre marker animation.
 
 Collision avoidance and leader-line routing are post-v0. Authors pick `placement` explicitly.
 
@@ -454,10 +487,10 @@ v0 insets are intentionally narrow:
 **In scope**
 
 - One or more inset maps, each a second MapLibre instance in a framed rectangle.
-- `frame` in normalized canvas coordinates.
+- `frame` in normalized canvas coordinates (`x + width <= 1`, `y + height <= 1`).
 - Static `look` (explicit camera or `fit`).
-- Optional region highlights and traces inside the inset, using the same resolvers.
-- Visibility window with fade.
+- Optional region highlights and static (100% drawn) traces inside the inset, using the same resolvers.
+- Visibility window with `fadeIn` / `fadeOut`.
 
 **Out of scope for v0**
 
@@ -536,7 +569,7 @@ A vertical short: establish the eastern Mediterranean, fit to Cyprus, dim the su
     {
       "type": "regionHighlight",
       "id": "highlight-cy",
-      "regions": ["CY", "Cyprus"],
+      "regions": ["CY"],
       "window": { "start": 2.2, "end": 10.0 },
       "dim": { "opacity": 0.58 },
       "fill": { "opacity": 0.35 },
@@ -547,7 +580,8 @@ A vertical short: establish the eastern Mediterranean, fit to Cyprus, dim the su
     {
       "type": "trace",
       "id": "trace-cy-coast",
-      "window": { "start": 3.0, "end": 5.5 },
+      "window": { "start": 3.0, "end": 10.0 },
+      "drawDuration": 2.5,
       "easing": "easeInOut",
       "source": { "kind": "regionBorder", "region": "CY" },
       "stroke": { "width": 3.5 }
@@ -568,12 +602,12 @@ A vertical short: establish the eastern Mediterranean, fit to Cyprus, dim the su
       "frame": { "x": 0.08, "y": 0.62, "width": 0.38, "height": 0.22 },
       "look": {
         "fit": {
-          "regions": ["CY"],
+          "regions": ["Cyprus"],
           "padding": 24,
           "maxZoom": 9
         }
       },
-      "regions": ["CY"]
+      "regions": ["Cyprus"]
     }
   ]
 }
@@ -586,13 +620,13 @@ Beat sheet the clock must realize:
 | 0.0 s | Eastern Med at zoom 5.4, no highlight |
 | 2.2–2.65 s | Highlight and dim fade in while the camera is still fitting |
 | 2.5 s | Camera arrives on the Cyprus fit |
-| 3.0–5.5 s | Coastline traces around Cyprus |
-| 5.2 s | Nicosia callout appears |
+| 3.0–5.5 s | Coastline traces from 0% to 100% around Cyprus, then holds through 10.0 s |
+| 5.2 s | Nicosia callout fades in |
 | 6.8 s | Inset fades in, lower left |
-| 7.0–10.0 s | Main camera eases out toward the end pose; highlight, pin, and inset hold until their windows end |
+| 7.0–10.0 s | Main camera eases out toward the end pose; highlight, trace, pin, and inset hold until their windows end |
 | 9.966… s | Last encoded frame (`i = 299` at 30 fps) |
 
-`validate` must resolve `"CY"` and `"Cyprus"` to the same Natural Earth feature. `snapshot --at 0,2.5,5.5,7,9.5,10` is the QA set for this scene (`t = 10` inspects the end pose; it is not an encoded frame).
+`validate` must resolve `"CY"` (highlight/trace) and `"Cyprus"` (inset) to the same Natural Earth feature. `snapshot --at 0,2.5,5.5,7,9.5,10` is the QA set for this scene (`t = 10` inspects the end pose; it is not an encoded frame).
 
 ---
 
@@ -711,12 +745,14 @@ Success (`--json`):
   "ok": true,
   "schemaVersion": "0.1",
   "id": "cyprus-eastern-med-10s",
+  "datasetVersion": "natural-earth-10m-admin-0@5.1.1",
   "durationSeconds": 10,
   "fps": 30,
   "frameCount": 300,
   "canvas": { "preset": "9:16", "width": 1080, "height": 1920 },
   "resolvedRegions": [
-    { "ref": "CY", "adm0A3": "CYP", "name": "Cyprus" }
+    { "ref": "CY", "adm0A3": "CYP", "name": "Cyprus" },
+    { "ref": "Cyprus", "adm0A3": "CYP", "name": "Cyprus" }
   ],
   "warnings": []
 }
@@ -730,12 +766,12 @@ Failure: `{ "ok": false, "errors": [ ... ] }` and exit `1`.
 terrastudio snapshot scene.scene.json --at 0,2.5,5.5,7,9.5,10 --out ./qa --json
 ```
 
-Renders still PNGs at the given times (seconds). Each time is seeked independently (order must not matter). Output files: `qa/<id>@t<seconds>.png` plus `qa/snapshot.json` with camera, settle timings, and checksums.
+Renders still PNGs at the given times (seconds). Each time is seeked independently (order must not matter). Output files: `qa/<id>@t<seconds>.png`—where `<id>` is slug-validated and `<seconds>` is formatted to fixed 3 decimal places (e.g. `cyprus-eastern-med-10s@t2.500.png`, `cyprus-eastern-med-10s@t9.967.png`)—plus `qa/snapshot.json` with camera, settle timings, and checksums.
 
 **Keyframe snapshot QA workflow** (agents and humans):
 
 1. `validate` the scene.
-2. `snapshot` at `t = 0`, every camera keyframe time, every layer window start/end, and the last frame.
+2. `snapshot` at `t = 0`, every camera keyframe time, every layer window start/end (plus `window.start + drawDuration` for traces), and the last frame.
 3. Inspect stills for: correct region, dim mask, trace progress, callout placement, inset frame, attribution, 9:16 crop.
 4. Only then `render`.
 
@@ -769,6 +805,10 @@ Success (`--json`):
   "width": 1080,
   "height": 1920,
   "durationSeconds": 10,
+  "ffmpeg": {
+    "bin": "ffmpeg",
+    "args": ["-y", "-framerate", "30", "-i", "frame-%05d.png", "-c:v", "libx264", "-pix_fmt", "yuv420p", "./out/cyprus.mp4"]
+  },
   "settleMs": { "p50": 0, "p95": 0, "max": 0 }
 }
 ```
@@ -890,7 +930,7 @@ Settle these before writing Milestone 1 code. Each is a real trade-off, not a na
 | **Chromium + GPU** (ANGLE / native) | Fast enough for 300-frame 1080×1920 jobs | CI needs a GPU or a virtual GPU; checksums may differ by driver |
 | **Hybrid** | GPU locally, SwiftShader in CI | Two settle/perf profiles to maintain |
 
-**Recommendation to debate:** default GPU when present, SwiftShader fallback, and **checksum tests pinned to one backend**. Do not claim cross-GPU byte identity until measured.
+**Recommendation to debate:** default GPU when present, SwiftShader fallback, and **checksum tests pinned to one backend**. Keep GPU-less CI on small `snapshot` sets rather than full 300-frame SwiftShader renders, and do not claim cross-GPU byte identity until measured.
 
 ### 11.2 Basemap PMTiles sourcing and licensing
 
@@ -901,32 +941,33 @@ Settle these before writing Milestone 1 code. Each is a real trade-off, not a na
 | **Natural Earth raster / vector only** | Public domain, tiny, very editorial | Weak at city scale; less “map” under the highlight |
 | **User-supplied archive only** | No license TerraStudio redistributes | Worse first-run experience |
 
-**Recommendation to debate:** v0 requires a local archive path in the scene; docs describe a Protomaps regional extract as the expected OSM basemap and Natural Earth as the geometry source. Do not vendor a planet file in git.
+**Recommendation to debate:** support two tiers—a tiny bundled **Natural Earth editorial basemap** (public domain, zero downloads, zero ODbL burden, ideal for country-scale Vox/CaspianReport zooms) as the zero-config default, plus optional **local Protomaps PMTiles** for city-scale zooms (automatically enabling © OpenStreetMap attribution). Do not vendor a planet file in git.
 
 ### 11.3 Package layout
 
 | Option | Pros | Cons |
 | --- | --- | --- |
 | **Single package** `terrastudio` | Simple first release | Clock, CLI, and data versions couple |
-| **Monorepo:** `@terrastudio/core`, `@terrastudio/cli`, `@terrastudio/data` | Adapters depend on core only; data versioned separately | More release machinery |
+| **Monorepo:** `@terrastudio/core`, `@terrastudio/driver`, `@terrastudio/cli`, `@terrastudio/data` | Adapters depend on `core` + `driver` only; data versioned separately | More release machinery |
 | **CLI repo + core library later** | Fastest Milestone 1 | Adapter extraction becomes a refactor |
 
-**Recommendation to debate:** start as a monorepo with `core` (clock + schema + resolve) and `cli` (Chromium + FFmpeg), even if only one package is published later. Keep Natural Earth artifacts out of the JS bundle.
+**Recommendation to debate:** start as a monorepo splitting `core` (pure Node/browser clock + schema + resolve), `driver` (browser-side MapLibre applicator + settle), `cli` (Playwright + local server + FFmpeg), and `data` (Natural Earth artifacts out of the JS bundle), even if only one package is published initially. Keeping `driver` separate from `cli` makes future Remotion/HyperFrames adapters thin wrappers.
 
 ### 11.4 Capture host and encode
 
-- Playwright vs Puppeteer vs a custom Chromium launcher.
-- System FFmpeg vs `ffmpeg-static`.
-- Whether Milestone 1 writes PNG only (yes, per §10) and Milestone 3 owns encode.
+- **Playwright** vs Puppeteer vs custom Chromium launcher (leaning Playwright for TypeScript ergonomics and `omitBackground: true` alpha screenshots).
+- **System `ffmpeg`** (configurable via `--ffmpeg` / `TERRASTUDIO_FFMPEG`) vs `ffmpeg-static` (system binary avoids install bloat and missing ProRes encoders).
+- Optional stdin pipe (`-f image2pipe -vcodec png -i -`) to avoid writing hundreds of temp PNGs to disk unless `--frames-dir` is passed.
+- Milestone 1 writes PNG only (per §10) and Milestone 3 owns encode.
 
 ### 11.5 Geometry storage
 
-- Vendored simplified GeoJSON vs FlatGeobuf vs a small SQLite.
-- 1:10m vs 1:50m for editorial zooms (10m is heavier; 50m is coarse when fitting a small country on 9:16).
+- **1:10m** vs 1:50m (leaning 1:10m: 1:50m looks coarse on 9:16 1080×1920 for small countries like Cyprus, Singapore, or Israel).
+- **TopoJSON** (compact, preserves shared borders cleanly without slivers) vs FlatGeobuf vs simplified GeoJSON, paired with a tiny prebuilt metadata index (ISO, `ADM0_A3`, aliases, bboxes, label points) so `validate` runs in milliseconds without parsing full polygons.
 
 ### 11.6 Overlay style without a basemap
 
-Transparent clips may want highlights and traces only. Decide whether `tiles.basemap` is optional when `background` is `transparent`.
+Transparent clips (`background: "transparent"`) may want highlights, traces, and callouts only. Make `tiles.basemap` optional when `background` is `transparent` (or whenever a bundled Natural Earth editorial base is selected per §11.2).
 
 ### 11.7 Checksum policy
 

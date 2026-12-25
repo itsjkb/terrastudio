@@ -62,7 +62,8 @@ Scenes are JSON (`schemaVersion: "0.1"`), typed in TypeScript and validatable wi
     {
       "type": "trace",
       "id": "trace-cy-coast",
-      "window": { "start": 3.0, "end": 5.5 },
+      "window": { "start": 3.0, "end": 10.0 },
+      "drawDuration": 2.5,
       "source": { "kind": "regionBorder", "region": "CY" }
     },
     {
