@@ -1,3 +1,4 @@
+import type { MultiLineString } from "geojson";
 import { TerraStudioError } from "./errors.js";
 import type { ResolvedCameraPose } from "./fit.js";
 import {
@@ -8,7 +9,14 @@ import {
   normalizeBearing,
   shortestArcDelta,
 } from "./math.js";
-import type { ResolvedKeyframe, ResolvedScene } from "./validate.js";
+import { sliceTraceGeometry } from "./trace.js";
+import type {
+  ResolvedCalloutLayer,
+  ResolvedKeyframe,
+  ResolvedRegionHighlightLayer,
+  ResolvedScene,
+  ResolvedTraceLayer,
+} from "./validate.js";
 
 export type Seconds = number;
 
@@ -42,13 +50,34 @@ export interface RegionLayerState {
 
 export interface TraceLayerState {
   id: string;
+  visible: boolean;
+  progress: number; // eased cumulative-length fraction in [0, 1]
+  opacity: number; // window fadeOut ramp in [0, 1]
+  stroke: {
+    color: string; // #RRGGBB
+    opacity: number; // effective opacity (AA/255 * opacity; 0 when !visible)
+    width: number;
+  };
+  geometry: MultiLineString; // empty MultiLineString when !visible or progress === 0
 }
 
 export interface CalloutState {
   id: string;
+  visible: boolean;
+  opacity: number; // window fadeIn/fadeOut ramp in [0, 1]
+  anchor: [number, number]; // [lng, lat]
+  regionCode?: string; // ADM0_A3 when region-anchored
+  title: string;
+  subtitle?: string;
+  placement: "above" | "below" | "left" | "right";
 }
 
 export interface InsetState {
+  id: string;
+}
+
+export interface GeographicLayerRef {
+  type: "regionHighlight" | "trace";
   id: string;
 }
 
@@ -56,6 +85,8 @@ export interface FrameState {
   timeSeconds: Seconds;
   frameIndex: number;
   camera: CameraState;
+  /** Authored scene z-order across regionHighlight and trace layers. */
+  geographicLayerOrder: GeographicLayerRef[];
   regions: RegionLayerState[];
   traces: TraceLayerState[];
   callouts: CalloutState[];
@@ -67,6 +98,17 @@ export interface ClockCore {
   readonly durationSeconds: Seconds;
   readonly fps: number;
   readonly frameCount: number;
+}
+
+function isWindowActive(
+  t: number,
+  window: { start: number; end: number },
+  durationSeconds: number,
+): boolean {
+  if (window.end <= window.start) return false;
+  return window.end === durationSeconds
+    ? t >= window.start && t <= window.end
+    : t >= window.start && t < window.end;
 }
 
 function evaluateCamera(
@@ -133,8 +175,130 @@ function cloneCamera(pose: ResolvedCameraPose): CameraState {
   };
 }
 
+function evaluateRegionLayer(
+  layer: ResolvedRegionHighlightLayer,
+  timeSeconds: number,
+  durationSeconds: number,
+): RegionLayerState {
+  const ramp = computeWindowOpacity(
+    timeSeconds,
+    layer.window,
+    durationSeconds,
+    layer.fadeIn,
+    layer.fadeOut,
+  );
+  const visible = ramp > 0;
+  return {
+    id: layer.id,
+    regions: [...layer.regions],
+    visible,
+    opacity: ramp,
+    dim: {
+      enabled: layer.dim.enabled,
+      color: layer.dim.color,
+      opacity: layer.dim.enabled ? layer.dim.baseOpacity * ramp : 0,
+    },
+    fill: {
+      color: layer.fill.color,
+      opacity: layer.fill.baseOpacity * ramp,
+    },
+    stroke: {
+      color: layer.stroke.color,
+      opacity: layer.stroke.baseOpacity * ramp,
+      width: layer.stroke.width,
+    },
+  };
+}
+
+function evaluateTraceLayer(
+  layer: ResolvedTraceLayer,
+  timeSeconds: number,
+  durationSeconds: number,
+): TraceLayerState {
+  if (!isWindowActive(timeSeconds, layer.window, durationSeconds)) {
+    return {
+      id: layer.id,
+      visible: false,
+      progress: 0,
+      opacity: 0,
+      stroke: {
+        color: layer.stroke.color,
+        opacity: 0,
+        width: layer.stroke.width,
+      },
+      geometry: { type: "MultiLineString", coordinates: [] },
+    };
+  }
+
+  const opacity = computeWindowOpacity(
+    timeSeconds,
+    layer.window,
+    durationSeconds,
+    0,
+    layer.fadeOut,
+  );
+  const d = layer.drawDuration;
+  const progress =
+    d === 0
+      ? 1
+      : evaluateEasing(
+          layer.easing,
+          Math.max(0, Math.min(1, (timeSeconds - layer.window.start) / d)),
+        );
+
+  const geometry =
+    opacity > 0 && progress > 0
+      ? sliceTraceGeometry(layer.geometry, progress)
+      : { type: "MultiLineString" as const, coordinates: [] };
+
+  const visible = opacity > 0 && progress > 0 && geometry.coordinates.length > 0;
+
+  return {
+    id: layer.id,
+    visible,
+    progress,
+    opacity,
+    stroke: {
+      color: layer.stroke.color,
+      opacity: visible ? layer.stroke.baseOpacity * opacity : 0,
+      width: layer.stroke.width,
+    },
+    geometry,
+  };
+}
+
+function evaluateCalloutLayer(
+  layer: ResolvedCalloutLayer,
+  timeSeconds: number,
+  durationSeconds: number,
+): CalloutState {
+  const opacity = computeWindowOpacity(
+    timeSeconds,
+    layer.window,
+    durationSeconds,
+    layer.fadeIn,
+    layer.fadeOut,
+  );
+  return {
+    id: layer.id,
+    visible: opacity > 0,
+    opacity,
+    anchor: [layer.anchor[0], layer.anchor[1]],
+    ...(layer.regionCode ? { regionCode: layer.regionCode } : {}),
+    title: layer.title,
+    ...(layer.subtitle !== undefined ? { subtitle: layer.subtitle } : {}),
+    placement: layer.placement,
+  };
+}
+
 export function createClock(scene: ResolvedScene): ClockCore {
   const { durationSeconds, fps, frameCount, height } = scene.canvas;
+  const geographicLayerOrder: GeographicLayerRef[] = scene.layers
+    .filter(
+      (l): l is ResolvedRegionHighlightLayer | ResolvedTraceLayer =>
+        l.type === "regionHighlight" || l.type === "trace",
+    )
+    .map((l) => ({ type: l.type, id: l.id }));
 
   return {
     durationSeconds,
@@ -150,45 +314,24 @@ export function createClock(scene: ResolvedScene): ClockCore {
       }
 
       const camera = evaluateCamera(scene.camera.keyframes, timeSeconds, height);
-
-      const regions: RegionLayerState[] = scene.layers.map((layer) => {
-        const ramp = computeWindowOpacity(
-          timeSeconds,
-          layer.window,
-          durationSeconds,
-          layer.fadeIn,
-          layer.fadeOut,
-        );
-        const visible = ramp > 0;
-        return {
-          id: layer.id,
-          regions: [...layer.regions],
-          visible,
-          opacity: ramp,
-          dim: {
-            enabled: layer.dim.enabled,
-            color: layer.dim.color,
-            opacity: layer.dim.enabled ? layer.dim.baseOpacity * ramp : 0,
-          },
-          fill: {
-            color: layer.fill.color,
-            opacity: layer.fill.baseOpacity * ramp,
-          },
-          stroke: {
-            color: layer.stroke.color,
-            opacity: layer.stroke.baseOpacity * ramp,
-            width: layer.stroke.width,
-          },
-        };
-      });
+      const regions = scene.regionLayers.map((layer) =>
+        evaluateRegionLayer(layer, timeSeconds, durationSeconds),
+      );
+      const traces = scene.traceLayers.map((layer) =>
+        evaluateTraceLayer(layer, timeSeconds, durationSeconds),
+      );
+      const callouts = scene.calloutLayers.map((layer) =>
+        evaluateCalloutLayer(layer, timeSeconds, durationSeconds),
+      );
 
       return {
         timeSeconds,
         frameIndex: Math.round(timeSeconds * fps),
         camera,
+        geographicLayerOrder: geographicLayerOrder.map((ref) => ({ ...ref })),
         regions,
-        traces: [],
-        callouts: [],
+        traces,
+        callouts,
         insets: [],
       };
     },

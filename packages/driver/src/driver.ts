@@ -1,6 +1,8 @@
 import type { CameraState, FrameState } from "@terrastudio/core";
 import type { Map as MapLibreMap, StyleSpecification } from "maplibre-gl";
-import { applyRegionPaint } from "./style-builder.js";
+import { type CalloutDiagnostic, renderCallouts } from "./callout-overlay.js";
+import { applyFrameLayers } from "./style-builder.js";
+import type { ThemeId } from "./themes/index.js";
 
 function angularDiff(a: number, b: number): number {
   const d = ((((a - b + 180) % 360) + 360) % 360) - 180;
@@ -64,6 +66,7 @@ export interface MapLibreConstructorModule {
 
 export interface DriverInitOptions {
   mapId?: string;
+  theme?: ThemeId;
   container: HTMLElement;
   style: StyleSpecification;
   initialCamera?: CameraState;
@@ -125,6 +128,7 @@ export function verifyAppliedCameraPose(
 
 export class TerraStudioMapDriver {
   readonly mapId: string;
+  readonly theme: ThemeId;
   readonly map: MapLibreMap;
   private readonly maplibregl: MapLibreConstructorModule;
   private readonly settleTimeoutMs: number;
@@ -135,6 +139,7 @@ export class TerraStudioMapDriver {
 
   constructor(options: DriverInitOptions) {
     this.mapId = options.mapId ?? "main";
+    this.theme = options.theme ?? "editorial-dark";
     this.maplibregl = options.maplibregl;
     this.settleTimeoutMs = options.settleTimeoutMs ?? 30_000;
     this.requiredFontWeights = options.requiredFontWeights ?? [500, 600, 700];
@@ -195,11 +200,14 @@ export class TerraStudioMapDriver {
       return;
     }
 
+    // Load both Latin ("Cyprus") and Latin-Ext ("\u0100\u015F" in U+0100-02BA) samples for every
+    // required weight so all 6 unicode-range faces in fonts.css are fetched and verified (L5).
     try {
       await Promise.all(
-        this.requiredFontWeights.map((weight) =>
+        this.requiredFontWeights.flatMap((weight) => [
           document.fonts.load(`${weight} 24px "Noto Sans"`, "Cyprus"),
-        ),
+          document.fonts.load(`${weight} 24px "Noto Sans"`, "\u0100\u015F"),
+        ]),
       );
       await document.fonts.ready;
     } catch (err) {
@@ -212,23 +220,40 @@ export class TerraStudioMapDriver {
       throw new CaptureDriverError("RESOURCE_LOAD_FAILED", record.message, record);
     }
 
-    const loadedWeights = new Set<string>();
+    const requiredSet = new Set(this.requiredFontWeights.map(String));
+    const facesByWeight = new Map<string, FontFace[]>();
+
     document.fonts.forEach((face) => {
       const fam = face.family.replace(/^["']|["']$/g, "");
-      if (fam === "Noto Sans" && face.status === "loaded") {
-        loadedWeights.add(String(face.weight));
+      const weight = String(face.weight);
+      if (fam === "Noto Sans" && requiredSet.has(weight)) {
+        const list = facesByWeight.get(weight) ?? [];
+        list.push(face);
+        facesByWeight.set(weight, list);
       }
     });
 
     for (const weight of this.requiredFontWeights) {
-      if (!loadedWeights.has(String(weight))) {
+      const faces = facesByWeight.get(String(weight)) ?? [];
+      if (faces.length === 0) {
         const record: ResourceErrorRecord = {
           mapId: this.mapId,
           kind: "font",
-          message: `Required local font Noto Sans weight ${weight} did not reach status "loaded".`,
+          message: `Required local font Noto Sans weight ${weight} is missing from document.fonts.`,
         };
         this.resourceErrors.push(record);
         throw new CaptureDriverError("RESOURCE_LOAD_FAILED", record.message, record);
+      }
+      for (const face of faces) {
+        if (face.status !== "loaded") {
+          const record: ResourceErrorRecord = {
+            mapId: this.mapId,
+            kind: "font",
+            message: `Required local font Noto Sans weight ${weight} (${face.unicodeRange}) has status "${face.status}" (expected "loaded").`,
+          };
+          this.resourceErrors.push(record);
+          throw new CaptureDriverError("RESOURCE_LOAD_FAILED", record.message, record);
+        }
       }
     }
 
@@ -260,7 +285,11 @@ export class TerraStudioMapDriver {
       externalErrors?: () => ResourceErrorRecord[];
       overrideCameraAfterJump?: Partial<CameraState>;
     },
-  ): Promise<{ appliedCamera: AppliedCameraPose; settleMs: number }> {
+  ): Promise<{
+    appliedCamera: AppliedCameraPose;
+    settleMs: number;
+    callouts: CalloutDiagnostic[];
+  }> {
     const startMs = performance.now();
 
     const checkErrors = () => {
@@ -279,7 +308,7 @@ export class TerraStudioMapDriver {
     await this.ensureFontsLoaded();
     checkErrors();
 
-    // Register idle listener BEFORE jumpTo / paint updates / triggerRepaint (§5.3)
+    // Register idle listener BEFORE jumpTo / layer updates / triggerRepaint (§5.3)
     await new Promise<void>((resolve, reject) => {
       let finished = false;
       let idleObserved = false;
@@ -375,10 +404,10 @@ export class TerraStudioMapDriver {
       }
 
       if (this.styleLoaded || this.map.isStyleLoaded()) {
-        applyRegionPaint(this.map, state.regions);
+        applyFrameLayers(this.map, state);
       } else {
         this.map.once("style.load", () => {
-          applyRegionPaint(this.map, state.regions);
+          applyFrameLayers(this.map, state);
           this.map.triggerRepaint();
         });
       }
@@ -386,7 +415,15 @@ export class TerraStudioMapDriver {
       this.map.triggerRepaint();
     });
 
-    // Flush two animation frames so WebGL compositor & DOM layout settle before screenshot
+    // Project and synchronously render HTML/SVG callout overlays against the settled camera (§6.7)
+    const callouts = renderCallouts(
+      this.map.getContainer(),
+      this.map,
+      state.callouts,
+      this.theme,
+    );
+
+    // Flush two animation frames so WebGL compositor & DOM overlay layout settle before screenshot
     await new Promise<void>((r) =>
       requestAnimationFrame(() => requestAnimationFrame(() => r())),
     );
@@ -405,7 +442,7 @@ export class TerraStudioMapDriver {
     }
 
     const settleMs = Number((performance.now() - startMs).toFixed(2));
-    return { appliedCamera: poseCheck.applied, settleMs };
+    return { appliedCamera: poseCheck.applied, settleMs, callouts };
   }
 
   destroy(): void {

@@ -102,8 +102,15 @@ describe("@terrastudio/data", () => {
     expect(boundaries.features.length).toBe(1);
     expect(labels.features.length).toBe(land.features.length);
 
-    // Pinned local Noto Sans WOFF2 weights 500, 600, 700 + fonts.css
-    expect(fs.existsSync(path.join(paths.fontsDir, "fonts.css"))).toBe(true);
+    // Pinned local Noto Sans WOFF2 weights 500, 600, 700 + fonts.css with explicit unicode-range blocks (L5)
+    const fontsCssPath = path.join(paths.fontsDir, "fonts.css");
+    expect(fs.existsSync(fontsCssPath)).toBe(true);
+    const fontsCss = fs.readFileSync(fontsCssPath, "utf8");
+    const faceBlocks = fontsCss.match(/@font-face\s*\{[^}]+\}/g) ?? [];
+    expect(faceBlocks).toHaveLength(6);
+    for (const block of faceBlocks) {
+      expect(block).toContain("unicode-range:");
+    }
     for (const weight of [500, 600, 700]) {
       for (const subset of ["latin", "latin-ext"]) {
         const fontFile = path.join(paths.fontsDir, `noto-sans-${subset}-${weight}-normal.woff2`);
@@ -138,5 +145,25 @@ describe("@terrastudio/data", () => {
     const glyphA = sb0.stacks[0].glyphs.find((g) => g.id === 65);
     expect(glyphA).toBeDefined();
     expect(glyphA!.bitmap && glyphA!.bitmap.length).toBeGreaterThan(0);
+  });
+
+  it("populates exact alias tables including Cyprus, USA, UK, and ambiguous multi-matches", () => {
+    const cyp = getRegionMetadataByAdm0A3("CYP")!;
+    expect(cyp.aliases).toContain("Cyprus");
+    expect(cyp.aliases).toContain("Republic of Cyprus");
+
+    const usa = getRegionMetadataByAdm0A3("USA")!;
+    expect(usa.aliases).toContain("United States");
+    expect(usa.aliases).toContain("United States of America");
+
+    const gbr = getRegionMetadataByAdm0A3("GBR")!;
+    expect(gbr.aliases).toContain("UK");
+    expect(gbr.aliases).toContain("United Kingdom");
+
+    // Congo is intentionally shared across COD & COG for deterministic REGION_AMBIGUOUS
+    const cod = getRegionMetadataByAdm0A3("COD")!;
+    const cog = getRegionMetadataByAdm0A3("COG")!;
+    expect(cod.aliases).toContain("Congo");
+    expect(cog.aliases).toContain("Congo");
   });
 });

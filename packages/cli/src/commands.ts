@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import {
+  computeKeyframes,
   TerraStudioError,
   validateScene,
   type ValidateSceneResult,
@@ -22,6 +23,7 @@ interface ParsedArgs {
   positional: string[];
   json: boolean;
   quiet: boolean;
+  keyframes: boolean;
   scene?: string;
   gl?: string;
   at?: string;
@@ -34,6 +36,7 @@ function parseArgv(argv: string[]): ParsedArgs {
     positional: [],
     json: false,
     quiet: false,
+    keyframes: false,
   };
 
   let i = 0;
@@ -44,6 +47,9 @@ function parseArgv(argv: string[]): ParsedArgs {
       i++;
     } else if (arg === "--quiet") {
       result.quiet = true;
+      i++;
+    } else if (arg === "--keyframes") {
+      result.keyframes = true;
       i++;
     } else if (arg === "--scene" || arg === "--gl" || arg === "--at" || arg === "--out") {
       const next = argv[i + 1];
@@ -134,7 +140,7 @@ export async function runCli(argv: string[], io: CliIo = defaultIo): Promise<num
     const err = new TerraStudioError(
       "USAGE_INVALID",
       command
-        ? `Unknown command "${command}". Supported Milestone 1 commands: validate, snapshot.`
+        ? `Unknown command "${command}". Supported commands: validate, snapshot.`
         : "Missing command. Usage: terrastudio <validate|snapshot> <scene.scene.json> [flags]",
       { exitCode: 2 },
     );
@@ -155,6 +161,31 @@ export async function runCli(argv: string[], io: CliIo = defaultIo): Promise<num
     // Validate global --gl flag early for both commands
     const glPolicy = resolveGlPolicy(parsed.gl);
 
+    if (command === "validate" && (parsed.at !== undefined || parsed.keyframes)) {
+      throw new TerraStudioError(
+        "USAGE_INVALID",
+        "Flags --at and --keyframes are only valid with the snapshot command.",
+        { exitCode: 2 },
+      );
+    }
+
+    if (command === "snapshot") {
+      if (parsed.at !== undefined && parsed.keyframes) {
+        throw new TerraStudioError(
+          "USAGE_INVALID",
+          "Cannot combine --at and --keyframes; pass exactly one.",
+          { exitCode: 2, hint: "Use either --at <t1,t2,...> or --keyframes." },
+        );
+      }
+      if (parsed.at === undefined && !parsed.keyframes) {
+        throw new TerraStudioError(
+          "USAGE_INVALID",
+          "Missing required flag --at or --keyframes for snapshot.",
+          { exitCode: 2, hint: "Pass --at <t1,t2,...> (e.g. --at 0,2.5,10) or --keyframes." },
+        );
+      }
+    }
+
     const validation = loadAndValidateSceneFile(scenePath);
     if (!validation.ok) {
       return emitFailure(validation.errors, parsed.json, io, 1);
@@ -172,18 +203,18 @@ export async function runCli(argv: string[], io: CliIo = defaultIo): Promise<num
     }
 
     // snapshot command
-    if (!parsed.at) {
-      throw new TerraStudioError("USAGE_INVALID", "Missing required flag --at for snapshot.", {
-        exitCode: 2,
-        hint: "Pass --at <t1,t2,...>, e.g. --at 0,2.5,2.65,10.",
-      });
-    }
     const outDir = parsed.out ?? "./qa";
-    const timestamps = parseAtTimestamps(
-      parsed.at,
-      validation.resolved.canvas.durationSeconds,
-      validation.resolved.id,
-    );
+    const timestamps = parsed.keyframes
+      ? computeKeyframes(validation.resolved).map((k) => ({
+          timeSeconds: k.timeSeconds,
+          formattedSeconds: k.formattedSeconds,
+          filename: k.filename,
+        }))
+      : parseAtTimestamps(
+          parsed.at!,
+          validation.resolved.canvas.durationSeconds,
+          validation.resolved.id,
+        );
 
     const manifest = await runSnapshot({
       resolved: validation.resolved,

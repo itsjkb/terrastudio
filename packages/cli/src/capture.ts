@@ -4,15 +4,23 @@ import path from "node:path";
 import {
   type CameraState,
   createClock,
+  formatSnapshotSeconds,
   type FrameState,
   type ResolvedScene,
   TerraStudioError,
 } from "@terrastudio/core";
 import { getRegionGeometry } from "@terrastudio/data";
-import { buildStyle, type CapturePageBridge, type ResourceErrorRecord } from "@terrastudio/driver";
+import {
+  buildStyle,
+  type CalloutDiagnostic,
+  type CapturePageBridge,
+  type ResourceErrorRecord,
+} from "@terrastudio/driver";
 import type { MultiPolygon, Polygon } from "geojson";
 import { chromium } from "playwright";
 import { type FaultResponse, startLoopbackAssetServer } from "./server.js";
+
+export { formatSnapshotSeconds };
 
 export type GlPolicy = "auto" | "gpu" | "swiftshader";
 
@@ -31,6 +39,7 @@ export interface SnapshotEntry {
   settleMs: number;
   seekedCamera: CameraState;
   appliedCamera: CameraState;
+  callouts: CalloutDiagnostic[];
 }
 
 export interface SnapshotManifest {
@@ -57,11 +66,6 @@ export function resolveGlPolicy(cliFlag?: string, envVal = process.env.TERRASTUD
     `Invalid --gl value "${raw}"; expected "auto", "gpu", or "swiftshader".`,
     { exitCode: 2, hint: "Pass --gl auto, --gl gpu, or --gl swiftshader." },
   );
-}
-
-export function formatSnapshotSeconds(t: number): string {
-  const s = t.toFixed(3);
-  return s === "-0.000" ? "0.000" : s;
 }
 
 export function parseAtTimestamps(
@@ -123,18 +127,18 @@ export function parseAtTimestamps(
     }
   }
 
-  // Check for colliding 3-decimal filenames across distinct timestamps
+  // Detect colliding 3-decimal filenames among distinct timestamps (§8.2)
   const byFilename = new Map<string, number>();
   const items: ParsedTimestampItem[] = [];
   for (const t of uniqueTimes) {
     const formattedSeconds = formatSnapshotSeconds(t);
     const filename = `${sceneId}@t${formattedSeconds}.png`;
     const prev = byFilename.get(filename);
-    if (prev !== undefined && prev !== t) {
+    if (prev !== undefined) {
       throw new TerraStudioError(
         "SNAPSHOT_FILENAME_COLLISION",
-        `Distinct timestamps ${prev} s and ${t} s both format to filename "${filename}".`,
-        { hint: "Separate --at timestamps by at least 0.001 s (1 ms)." },
+        `Distinct --at timestamps ${prev} and ${t} both format to filename "${filename}".`,
+        { hint: "Separate --at timestamps by at least 0.001 s." },
       );
     }
     byFilename.set(filename, t);
@@ -150,58 +154,77 @@ export interface SnapshotRunOptions {
   outDir: string;
   glPolicy: GlPolicy;
   settleTimeoutMs?: number;
-  /** Test hook: inject HTTP fault responses on loopback asset paths. */
+  /** Test hooks for M1/M2 E2E fault & pose verification. */
   faultInjector?: (pathname: string) => FaultResponse | null;
-  /** Test hook: override applied camera pose after jumpTo to verify CAMERA_POSE_MISMATCH. */
-  overrideCameraAfterJump?: Partial<CameraState>;
-  /** Test hook: trigger a benign AbortController fetch inside the page before capture. */
   simulateBenignAbort?: boolean;
-  /** Test hook: trigger a disallowed external origin request inside the page. */
   simulateExternalOriginUrl?: string;
+  overrideCameraAfterJump?: Partial<CameraState>;
 }
 
 function getChromiumArgs(glPolicy: GlPolicy): string[] {
+  const common = [
+    "--disable-gpu-vsync",
+    "--hide-scrollbars",
+    "--mute-audio",
+    "--no-first-run",
+    "--disable-background-timer-throttling",
+    "--disable-renderer-backgrounding",
+  ];
   if (glPolicy === "swiftshader") {
     return [
+      ...common,
       "--use-gl=angle",
       "--use-angle=swiftshader",
       "--enable-unsafe-swiftshader",
       "--ignore-gpu-blocklist",
     ];
   }
-  if (glPolicy === "gpu") {
-    return ["--ignore-gpu-blocklist"];
-  }
-  // auto: allow native/ANGLE GPU when available; Chromium falls back to SwiftShader if absent
-  return ["--ignore-gpu-blocklist"];
+  return [...common, "--enable-webgl", "--ignore-gpu-blocklist"];
 }
 
-export async function runSnapshot(options: SnapshotRunOptions): Promise<SnapshotManifest> {
-  const { resolved, timestamps, outDir, glPolicy } = options;
-
-  // L8: Pre-check --out directory creation & writability before launching Chromium
-  const absOutDir = path.resolve(outDir);
+function preflightOutputDir(absOutDir: string): void {
   try {
     if (fs.existsSync(absOutDir)) {
-      if (!fs.statSync(absOutDir).isDirectory()) {
-        throw new Error(`"${absOutDir}" exists and is not a directory`);
+      const stat = fs.statSync(absOutDir);
+      if (!stat.isDirectory()) {
+        throw new Error(`Path "${absOutDir}" exists and is not a directory.`);
       }
-    } else {
-      fs.mkdirSync(absOutDir, { recursive: true });
+      fs.accessSync(absOutDir, fs.constants.W_OK);
+      return;
     }
-    fs.accessSync(absOutDir, fs.constants.W_OK);
+    // Check nearest existing ancestor is a writable directory (without creating --out before capture succeeds)
+    let cur = path.dirname(absOutDir);
+    while (!fs.existsSync(cur)) {
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    const stat = fs.statSync(cur);
+    if (!stat.isDirectory()) {
+      throw new Error(`Parent path "${cur}" is not a directory.`);
+    }
+    fs.accessSync(cur, fs.constants.W_OK);
   } catch (err) {
     throw new TerraStudioError(
       "OUTPUT_WRITE_FAILED",
       `Output directory "${absOutDir}" is not writable: ${err instanceof Error ? err.message : String(err)}`,
+      { hint: "Pass a writable directory path to --out." },
     );
   }
+}
+
+export async function runSnapshot(options: SnapshotRunOptions): Promise<SnapshotManifest> {
+  const { resolved, timestamps, outDir, glPolicy } = options;
+  const absOutDir = path.resolve(outDir);
+
+  // L8: Fail fast with OUTPUT_WRITE_FAILED before launching Chromium if --out is unwritable/file
+  preflightOutputDir(absOutDir);
 
   const clock = createClock(resolved);
 
   // Pre-collect geometries referenced by scene regionHighlight layers
   const geometryByCode: Record<string, Polygon | MultiPolygon> = {};
-  for (const layer of resolved.layers) {
+  for (const layer of resolved.regionLayers) {
     for (const code of layer.regions) {
       if (!geometryByCode[code]) {
         const geom = getRegionGeometry(code);
@@ -223,15 +246,21 @@ export async function runSnapshot(options: SnapshotRunOptions): Promise<Snapshot
     faultInjector: options.faultInjector,
   });
 
-  // Build base style once from clock.seek(0) + whole-scene regionLayers for static outline clearance (T5 M4)
+  // Build base style once (polygon-clipping dim masks & static label clearances computed once per scene)
+  const initialFrame = clock.seek(0);
   const baseStyle = buildStyle({
+    theme: resolved.theme,
     background: resolved.canvas.background,
     glyphs: `${server.origin}/assets/glyphs/{fontstack}/{range}.pbf`,
     land: `${server.origin}/assets/basemap/land.geojson`,
     boundaries: `${server.origin}/assets/basemap/boundaries.geojson`,
     labels: `${server.origin}/assets/basemap/labels.geojson`,
-    regions: clock.seek(0).regions,
-    regionLayers: resolved.layers,
+    regionLayers: resolved.regionLayers,
+    traceLayers: resolved.traceLayers,
+    calloutRegionCodes: resolved.calloutRegionCodes,
+    geographicLayerOrder: initialFrame.geographicLayerOrder,
+    regions: initialFrame.regions,
+    traces: initialFrame.traces,
     geometryByCode,
   });
 
@@ -245,8 +274,20 @@ export async function runSnapshot(options: SnapshotRunOptions): Promise<Snapshot
       paintByLayerId.set(`${prefix}:fill`, { "fill-opacity": r.visible ? r.fill.opacity : 0 });
       paintByLayerId.set(`${prefix}:outline`, { "line-opacity": r.visible ? r.stroke.opacity : 0 });
     }
+
+    const sources = { ...baseStyle.sources };
+    for (const tr of frame.traces) {
+      const id = `trace:${tr.id}`;
+      const existing = sources[id];
+      if (existing && existing.type === "geojson") {
+        sources[id] = { ...existing, data: tr.geometry };
+      }
+      paintByLayerId.set(id, { "line-opacity": tr.visible ? tr.stroke.opacity : 0 });
+    }
+
     return {
       ...baseStyle,
+      sources,
       layers: baseStyle.layers.map((layer) => {
         const patch = paintByLayerId.get(layer.id);
         if (!patch) return layer;
@@ -268,6 +309,7 @@ export async function runSnapshot(options: SnapshotRunOptions): Promise<Snapshot
     settleMs: number;
     seekedCamera: CameraState;
     appliedCamera: CameraState;
+    callouts: CalloutDiagnostic[];
   }> = [];
 
   try {
@@ -367,14 +409,16 @@ export async function runSnapshot(options: SnapshotRunOptions): Promise<Snapshot
       }, options.simulateExternalOriginUrl);
     }
 
-    // Build base style once (polygon-clipping masks are identical across timestamps; applyRegionPaint updates opacities)
     let renderEnv: RenderEnv | null = null;
 
-    // Seek, apply, settle, verify, and capture each requested timestamp independently (§8.2: order must not matter)
+    // Seek, apply, settle, verify, and capture each requested timestamp independently (§8.2: order must not matter).
+    // The single browser page reuses cached local basemap/font/glyph assets from Chromium's HTTP cache while
+    // initializing a fresh MapLibre instance per timestamp to prevent CrossTileSymbolIndex order hysteresis.
     for (const item of timestamps) {
       const state: FrameState = clock.seek(item.timeSeconds);
 
       const initPayload = {
+        theme: resolved.theme,
         style: styleForFrame(state) as unknown,
         initialCamera: state.camera,
         width: resolved.canvas.width,
@@ -465,6 +509,7 @@ export async function runSnapshot(options: SnapshotRunOptions): Promise<Snapshot
         settleMs: frameRes.settleMs,
         seekedCamera: state.camera,
         appliedCamera: frameRes.appliedCamera,
+        callouts: frameRes.callouts,
       });
     }
 
@@ -487,6 +532,7 @@ export async function runSnapshot(options: SnapshotRunOptions): Promise<Snapshot
           settleMs: cap.settleMs,
           seekedCamera: cap.seekedCamera,
           appliedCamera: cap.appliedCamera,
+          callouts: cap.callouts,
         });
       }
 

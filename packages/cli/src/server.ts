@@ -38,6 +38,7 @@ const MIME_TYPES: Record<string, string> = {
 };
 
 let cachedDriverBundle: string | null = null;
+const cachedStaticFiles = new Map<string, Buffer>();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -87,6 +88,15 @@ function getMapLibreDistDir(): string {
   return findUp(__dirname, path.join("node_modules", "maplibre-gl", "dist"));
 }
 
+function readCachedFile(filePath: string): Buffer | null {
+  const cached = cachedStaticFiles.get(filePath);
+  if (cached) return cached;
+  if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return null;
+  const buf = fs.readFileSync(filePath);
+  cachedStaticFiles.set(filePath, buf);
+  return buf;
+}
+
 function renderCaptureHtml(opts: LoopbackServerOptions): string {
   const bgStyle = opts.background === "transparent" ? "transparent" : "#000000";
   return `<!doctype html>
@@ -128,6 +138,7 @@ export async function startLoopbackAssetServer(
   const maplibreDistDir = getMapLibreDistDir();
   const driverBundle = await getDriverCaptureBundle();
   const indexHtml = renderCaptureHtml(options);
+  const cacheHeader = options.faultInjector ? "no-store" : "public, max-age=3600";
 
   const server = http.createServer((req, res) => {
     const rawUrl = req.url ?? "/";
@@ -147,6 +158,7 @@ export async function startLoopbackAssetServer(
       if (fault) {
         res.writeHead(fault.status, {
           "Content-Type": fault.contentType ?? "text/plain; charset=utf-8",
+          "Cache-Control": "no-store",
         });
         res.end(fault.body ?? `Injected fault ${fault.status} for ${pathname}`);
         return;
@@ -154,13 +166,19 @@ export async function startLoopbackAssetServer(
     }
 
     if (pathname === "/" || pathname === "/index.html") {
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
       res.end(indexHtml);
       return;
     }
 
     if (pathname === "/driver/capture-page.js") {
-      res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
+      res.writeHead(200, {
+        "Content-Type": "application/javascript; charset=utf-8",
+        "Cache-Control": cacheHeader,
+      });
       res.end(driverBundle);
       return;
     }
@@ -168,14 +186,18 @@ export async function startLoopbackAssetServer(
     if (pathname === "/vendor/maplibre-gl.js" || pathname === "/vendor/maplibre-gl.css") {
       const fileName = path.basename(pathname);
       const filePath = path.join(maplibreDistDir, fileName);
-      if (!fs.existsSync(filePath)) {
+      const buf = readCachedFile(filePath);
+      if (!buf) {
         res.writeHead(404);
         res.end("Not found");
         return;
       }
       const ext = path.extname(filePath).toLowerCase();
-      res.writeHead(200, { "Content-Type": MIME_TYPES[ext] ?? "application/octet-stream" });
-      fs.createReadStream(filePath).pipe(res);
+      res.writeHead(200, {
+        "Content-Type": MIME_TYPES[ext] ?? "application/octet-stream",
+        "Cache-Control": cacheHeader,
+      });
+      res.end(buf);
       return;
     }
 
@@ -187,14 +209,18 @@ export async function startLoopbackAssetServer(
         res.end("Forbidden");
         return;
       }
-      if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+      const buf = readCachedFile(target);
+      if (!buf) {
         res.writeHead(404);
         res.end("Not found");
         return;
       }
       const ext = path.extname(target).toLowerCase();
-      res.writeHead(200, { "Content-Type": MIME_TYPES[ext] ?? "application/octet-stream" });
-      fs.createReadStream(target).pipe(res);
+      res.writeHead(200, {
+        "Content-Type": MIME_TYPES[ext] ?? "application/octet-stream",
+        "Cache-Control": cacheHeader,
+      });
+      res.end(buf);
       return;
     }
 

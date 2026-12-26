@@ -1,14 +1,17 @@
 import type { CameraState, FrameState } from "@terrastudio/core";
 import type { StyleSpecification } from "maplibre-gl";
+import type { CalloutDiagnostic } from "./callout-overlay.js";
 import {
   CaptureDriverError,
   type MapLibreConstructorModule,
   type ResourceErrorRecord,
   TerraStudioMapDriver,
 } from "./driver.js";
+import type { ThemeId } from "./themes/index.js";
 
 export interface CapturePageBridge {
   init(config: {
+    theme: ThemeId;
     style: StyleSpecification;
     initialCamera?: CameraState;
     width: number;
@@ -36,6 +39,7 @@ export interface CapturePageBridge {
           pitch: number;
         };
         settleMs: number;
+        callouts: CalloutDiagnostic[];
       }
     | {
         ok: false;
@@ -78,6 +82,7 @@ const bridge: CapturePageBridge = {
     try {
       activeDriver = new TerraStudioMapDriver({
         mapId: "main",
+        theme: config.theme,
         container,
         style: config.style,
         initialCamera: config.initialCamera,
