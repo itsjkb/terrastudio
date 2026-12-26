@@ -4,7 +4,7 @@
 
 TerraStudio is a declarative motion-graphics layer for editorial maps: camera keyframes, country and region highlights with dimmed surroundings, traced borders and routes, callout pins, and insets. Scenes are files. Time is a clock you can seek. Output is a video or a transparent overlay you can drop into Remotion, HyperFrames, DaVinci Resolve, or an agent pipeline.
 
-**Status: Milestone 2 editorial motion vocabulary (pre-release).** The npm workspaces monorepo (`@terrastudio/core`, `@terrastudio/driver`, `@terrastudio/cli`, `@terrastudio/data`) implements Milestones 1–2 (`validate` and `snapshot --at` / `--keyframes` across all three themes `editorial-dark`, `editorial-light`, `caspian-night`, `9:16` & `16:9` presets, full ISO/ADM0_A3/alias resolution, `regionHighlight`, animated `trace` borders/routes/GeoJSON, and HTML/SVG `callout` pins). Milestones 3–4 (`inset`, `render`/FFmpeg, local Protomaps PMTiles + auto OSM attribution, adapters) are specified and planned next.
+**Status: Milestone 3 render, overlay & cache (pre-release).** The npm workspaces monorepo (`@terrastudio/core`, `@terrastudio/driver`, `@terrastudio/cli`, `@terrastudio/data`) implements Milestones 1–3 (`validate`, `snapshot --at/--keyframes`, `render` to BT.709 H.264 MP4 / ProRes 4444 `.mov` / straight-alpha PNG sequence via system `ffmpeg`, `cache warm`, full `inset` rendering, local Protomaps PMTiles + automatic `© OpenStreetMap` badge, all three editorial themes, `9:16` & `16:9` presets, full ISO/ADM0_A3/alias resolution, `regionHighlight`, `trace`, and `callout`). Milestone 4 (published JSON Schema, frozen adapter contract for Remotion/HyperFrames, optional preview) is planned next.
 
 The full architecture contract lives in [`docs/v0-spec.md`](docs/v0-spec.md), and concrete editorial palettes, typography, safe areas, and motion tokens live in [`docs/editorial-visual-spec.md`](docs/editorial-visual-spec.md).
 
@@ -103,29 +103,26 @@ The complete 10-second 9:16 worked example, including the inset, is in the [v0 s
 
 ## CLI workflow
 
-Available now in Milestone 2 (`validate`, `snapshot --at`, `snapshot --keyframes`):
+Available now in Milestone 3 (`validate`, `snapshot`, `render`, `cache warm`):
 
 ```text
 npm install
 npx playwright install chromium
 npm run build
 
-node packages/cli/dist/bin.js validate fixtures/cyprus-m2.scene.json --json
-node packages/cli/dist/bin.js snapshot fixtures/cyprus-m2.scene.json --keyframes --out ./qa --json
-node packages/cli/dist/bin.js snapshot fixtures/cyprus-m2.scene.json --at 0,2.5,4.25,5.5,7,10 --out ./qa --json
-```
-
-Planned for Milestone 3 (`render`):
-
-```text
-terrastudio render   scene.scene.json --out ./out/cyprus.mp4 --json
+node packages/cli/dist/bin.js validate fixtures/cyprus-full.scene.json --json
+node packages/cli/dist/bin.js snapshot fixtures/cyprus-full.scene.json --keyframes --out ./qa --json
+node packages/cli/dist/bin.js render   fixtures/cyprus-full.scene.json --out ./out/cyprus.mp4 --json
+node packages/cli/dist/bin.js render   overlay.scene.json --codec prores4444 --out ./out/overlay.mov --json
+node packages/cli/dist/bin.js cache warm --scene pmtiles.scene.json --out ./cache/extract.pmtiles --json
 ```
 
 | Command | Status | Role |
 | --- | --- | --- |
-| `validate` | **Milestone 2 (implemented)** | Schema, times, ISO/ADM0_A3/alias resolve, trace/callout validation, bundled Natural Earth base / basemap-free transparent overlay & local fonts/glyphs on disk (rejects `inset` with `LAYER_TYPE_UNSUPPORTED` and `tiles.basemap` with `BASEMAP_UNSUPPORTED` until Milestone 3). No browser. |
-| `snapshot` | **Milestone 2 (implemented)** | Seek to `--at` times or `--keyframes` QA set (with frame-aligned filename dedup), settle, verify camera pose & resources, write PNG stills + `snapshot.json`. |
-| `render` | Planned (Milestone 3) | Seek every frame, settle, encode MP4 or a transparent overlay via system `ffmpeg`. |
+| `validate` | **Milestone 3 (implemented)** | Schema, times, ISO/ADM0_A3/alias resolve, highlights/traces/callouts/insets, bundled Natural Earth / basemap-free transparent / local Protomaps PMTiles header & coverage check (`TILESET_COVERAGE_INCOMPLETE`, overzoom allowed), and local fonts/glyphs on disk. No browser. |
+| `snapshot` | **Milestone 3 (implemented)** | Seek to `--at` times or `--keyframes` QA set (with frame-aligned filename dedup), settle main + visible insets, verify camera pose & resources, write PNG stills + `snapshot.json`. |
+| `render` | **Milestone 3 (implemented)** | Seek every frame, settle main + visible insets, encode BT.709 H.264 MP4, ProRes 4444 `.mov`, or straight-alpha PNG sequence via system `ffmpeg` (stdin pipe default or `--frames-dir`). |
+| `cache warm` | **Milestone 3 (implemented)** | Extract a regional PMTiles v3 archive covering the scene's exact deterministic sample set (`t = i/fps`, `durationSeconds`, and inset viewports). |
 
 `--json` writes a single structured object to stdout so agents can drive the loop: validate, snapshot keyframes, inspect, then render.
 
@@ -179,8 +176,8 @@ Locked engineering decisions (WebGL/checksums, two-tier basemap + transparent ov
 | --- | --- |
 | [`packages/data`](packages/data) | `@terrastudio/data`: Natural Earth 1:10m Admin-0 `5.1.1` TopoJSON, metadata index, bundled basemap, local Noto Sans fonts & glyphs |
 | [`packages/core`](packages/core) | `@terrastudio/core`: strict `§6.1` Zod schema, region resolver, viewport-aware `look.fit` math, pure `ClockCore` |
-| [`packages/driver`](packages/driver) | `@terrastudio/driver`: 3 editorial themes (`editorial-dark`, `editorial-light`, `caspian-night`), MapLibre `5.24.2` style builder, trace/callout overlays, headless capture driver |
-| [`packages/cli`](packages/cli) | `@terrastudio/cli`: `terrastudio` CLI (`validate`, `snapshot --at/--keyframes`), loopback server, Playwright capture |
+| [`packages/driver`](packages/driver) | `@terrastudio/driver`: 3 editorial themes (`editorial-dark`, `editorial-light`, `caspian-night`), MapLibre `5.24.2` style builder (bundled NE + local PMTiles), trace/callout/inset/attribution overlays, headless capture driver |
+| [`packages/cli`](packages/cli) | `@terrastudio/cli`: `terrastudio` CLI (`validate`, `snapshot`, `render`, `cache warm`), loopback HTTP Range server, Playwright capture & system `ffmpeg` encoder |
 | [`fixtures`](fixtures) | Milestone 1 (`cyprus-m1.scene.json`), Milestone 2 (`cyprus-m2.scene.json`), and full `§6.9` (`cyprus-full.scene.json`) scene fixtures |
 | [`docs/v0-spec.md`](docs/v0-spec.md) | v0 architecture specification and locked engineering decisions |
 | [`docs/editorial-visual-spec.md`](docs/editorial-visual-spec.md) | Editorial 2D palettes, typography, safe areas, motion grammar, and visual QA |

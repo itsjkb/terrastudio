@@ -70,12 +70,17 @@ function createCard(doc: Document, callout: CalloutState, colors: CalloutColors)
   return card;
 }
 
-/** Render synchronously after jumpTo. No marker animation, prior-frame offsets or automatic re-placement. */
+/**
+ * Render synchronously after jumpTo. No marker animation, prior-frame offsets or automatic re-placement.
+ * When `zIndexById` is provided, each callout group gets its authored relative z-index (without creating
+ * an isolated stacking context on the wrapper) so callouts and insets interleave in exact scene order.
+ */
 export function renderCallouts(
   container: HTMLElement,
   map: Pick<MapLibreMap, "project">,
   callouts: readonly CalloutState[],
   themeId: ThemeId,
+  zIndexById?: Readonly<Record<string, number>>,
 ): CalloutDiagnostic[] {
   container.querySelector(":scope > [data-terrastudio-callouts]")?.remove();
   const visible = callouts.filter(({ visible, opacity }) => visible && opacity > 0);
@@ -85,14 +90,17 @@ export function renderCallouts(
   const doc = container.ownerDocument;
   const overlay = doc.createElement("div");
   overlay.dataset.terrastudioCallouts = "";
-  overlay.style.cssText = "position:absolute; inset:0; z-index:1; overflow:hidden; pointer-events:none";
+  overlay.style.cssText = zIndexById
+    ? "position:absolute; inset:0; overflow:hidden; pointer-events:none"
+    : "position:absolute; inset:0; z-index:1; overflow:hidden; pointer-events:none";
   const pins = visible.map((callout) => {
     const { x, y } = map.project(callout.anchor);
     const group = doc.createElement("div");
     group.dataset.calloutId = callout.id;
+    const zCss = zIndexById ? ` z-index:${zIndexById[callout.id] ?? 10};` : "";
     group.style.cssText = `
       position:absolute; left:${x}px; top:${y}px; width:0; height:0;
-      opacity:${callout.opacity};
+      opacity:${callout.opacity};${zCss}
     `;
     const pin = createPin(doc, colors);
     group.append(pin, createCard(doc, callout, colors));

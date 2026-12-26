@@ -9,7 +9,9 @@ import {
   type RegionIndexFile,
   type RegionMetadata,
 } from "@terrastudio/data";
+import type { MultiLineString } from "geojson";
 import { z } from "zod";
+import { evaluateCamera } from "./clock.js";
 import { type ErrorCode, formatPath, type ValidationIssue } from "./errors.js";
 import { type ResolvedCameraPose, resolveFitCamera } from "./fit.js";
 import {
@@ -18,6 +20,7 @@ import {
   DEFAULT_FIT_PADDING,
   type EasingName,
   INSET_DEFAULT_PADDING,
+  type InsetPixelRect,
   lngLatToMercator,
   mercatorToLngLat,
   normalizeBearing,
@@ -25,6 +28,12 @@ import {
   PRESET_DIMS,
   viewportMinZoom,
 } from "./math.js";
+import {
+  computeViewportBbox,
+  readPmtilesHeaderFromFile,
+  validatePmtilesCoverage,
+  type ViewportSample,
+} from "./pmtiles.js";
 import { resolveRegionRef } from "./resolver.js";
 import {
   BasemapRef,
@@ -51,6 +60,15 @@ import {
 } from "./trace.js";
 
 export type BasemapKind = "bundled-natural-earth" | "pmtiles" | "none";
+
+export interface PmtilesHeaderSummary {
+  minZoom: number;
+  maxZoom: number;
+  minLon: number;
+  minLat: number;
+  maxLon: number;
+  maxLat: number;
+}
 
 export interface ResolvedKeyframe {
   t: number;
@@ -153,10 +171,40 @@ export interface ResolvedCalloutLayer {
   fadeOut: number;
 }
 
+export interface ResolvedInsetTrace {
+  id: string;
+  sourceKind: "regionBorder" | "route" | "geojson";
+  regionCode?: string;
+  stroke: {
+    color: string; // #RRGGBB
+    baseOpacity: number; // AA/255
+    width: number;
+  };
+  geometry: MultiLineString; // static 100% drawn geometry
+}
+
+export interface ResolvedInsetLayer {
+  type: "inset";
+  id: string;
+  window: { start: number; end: number };
+  frame: { x: number; y: number; width: number; height: number };
+  pixelRect: InsetPixelRect;
+  camera: ResolvedCameraPose;
+  regions: string[]; // deduplicated ADM0_A3 codes
+  regionStyle: {
+    fill: { color: string; opacity: number };
+    stroke: { color: string; opacity: number; width: number };
+  };
+  traces: ResolvedInsetTrace[];
+  fadeIn: number;
+  fadeOut: number;
+}
+
 export type ResolvedLayer =
   | ResolvedRegionHighlightLayer
   | ResolvedTraceLayer
-  | ResolvedCalloutLayer;
+  | ResolvedCalloutLayer
+  | ResolvedInsetLayer;
 
 export interface ResolvedRegionEntry {
   ref: string;
@@ -183,6 +231,7 @@ export interface ResolvedScene {
     kind: BasemapKind;
     attributionRequired: boolean;
     resolvedPath?: string;
+    pmtilesHeader?: PmtilesHeaderSummary;
   };
   camera: {
     keyframes: ResolvedKeyframe[];
@@ -193,8 +242,11 @@ export interface ResolvedScene {
   regionLayers: ResolvedRegionHighlightLayer[];
   traceLayers: ResolvedTraceLayer[];
   calloutLayers: ResolvedCalloutLayer[];
+  insetLayers: ResolvedInsetLayer[];
   /** Deduplicated ADM0_A3 codes anchored by positive-window region callouts (suppress basemap labels for whole scene). */
   calloutRegionCodes: string[];
+  /** Deduplicated country names/aliases for calloutRegionCodes (used to suppress PMTiles country place labels). */
+  calloutRegionNames: string[];
   resolvedRegions: ResolvedRegionEntry[];
 }
 
@@ -228,15 +280,15 @@ export type ValidateSceneResult =
 
 export interface ValidateSceneOptions {
   scenePath?: string;
-  /** Default Milestone 2: regionHighlight, trace, callout (rejects inset with LAYER_TYPE_UNSUPPORTED). */
+  /** Default Milestone 3: all v0 layer types (regionHighlight, trace, callout, inset). */
   supportedLayerTypes?: ReadonlySet<string>;
-  /** Default Milestone 2: all 3 editorial themes (editorial-light, editorial-dark, caspian-night). */
+  /** Default Milestone 3: all 3 editorial themes (editorial-light, editorial-dark, caspian-night). */
   supportedThemes?: ReadonlySet<string>;
-  /** Default Milestone 2: false (rejects tiles.basemap with BASEMAP_UNSUPPORTED until M3 adds PMTiles + auto OSM attribution). */
+  /** Default Milestone 3: true (local Protomaps PMTiles + cache:<slug> + auto OSM attribution enabled). */
   allowExternalBasemap?: boolean;
-  /** Default Milestone 2: true (full alias table + _eh resolution). */
+  /** Default Milestone 3: true (full alias table + _eh resolution). */
   allowAliases?: boolean;
-  /** Default true: verify bundled fonts/glyphs/basemap assets (and optional PMTiles when enabled) exist on disk. */
+  /** Default true: verify bundled fonts/glyphs/basemap assets and optional PMTiles exist/validate on disk. */
   checkAssetsOnDisk?: boolean;
   /** Optional override for bundled assets directory (used by unit tests for L3 missing-asset checks). */
   bundledAssetsDir?: string;
@@ -257,6 +309,14 @@ export const M2_SUPPORTED_THEMES: ReadonlySet<string> = new Set([
   "editorial-dark",
   "caspian-night",
 ]);
+
+export const M3_SUPPORTED_LAYER_TYPES: ReadonlySet<string> = new Set([
+  "regionHighlight",
+  "trace",
+  "callout",
+  "inset",
+]);
+export const M3_SUPPORTED_THEMES: ReadonlySet<string> = M2_SUPPORTED_THEMES;
 
 const VALID_V0_LAYER_TYPES = new Set(["regionHighlight", "trace", "callout", "inset"]);
 const ALLOWED_ROOT_KEYS = new Set([
@@ -286,7 +346,7 @@ const TilesSchema = z
   .strict()
   .optional();
 
-function getDefaultCacheDir(): string {
+export function getDefaultCacheDir(): string {
   if (process.env.TERRASTUDIO_CACHE_DIR) {
     return process.env.TERRASTUDIO_CACHE_DIR;
   }
@@ -418,9 +478,9 @@ export function validateScene(
   rawInput: unknown,
   options?: ValidateSceneOptions,
 ): ValidateSceneResult {
-  const supportedLayerTypes = options?.supportedLayerTypes ?? M2_SUPPORTED_LAYER_TYPES;
-  const supportedThemes = options?.supportedThemes ?? M2_SUPPORTED_THEMES;
-  const allowExternalBasemap = options?.allowExternalBasemap ?? false;
+  const supportedLayerTypes = options?.supportedLayerTypes ?? M3_SUPPORTED_LAYER_TYPES;
+  const supportedThemes = options?.supportedThemes ?? M3_SUPPORTED_THEMES;
+  const allowExternalBasemap = options?.allowExternalBasemap ?? true;
   const allowAliases = options?.allowAliases ?? true;
   const checkAssetsOnDisk = options?.checkAssetsOnDisk ?? true;
   const warnings: ValidationIssue[] = [];
@@ -544,6 +604,81 @@ export function validateScene(
     }
   };
 
+  // Helper to resolve a trace source (shared between top-level trace and inset static trace)
+  const resolveTraceSource = (
+    rawSource: unknown,
+    parsedSource: z.infer<typeof TraceLayer>["source"] | null,
+    sourcePathPrefix: (string | number)[],
+  ): { lines: [number, number][][] | null; regionCode?: string } => {
+    if (!isPlainObject(rawSource)) return { lines: null };
+
+    if (rawSource.kind === "regionBorder") {
+      const refCheck = RegionRef.safeParse(rawSource.region);
+      if (refCheck.success) {
+        const r = resolveRegionRef(refCheck.data as RegionRefType, index, { allowAliases });
+        if (!r.ok) {
+          errors.push(
+            makeIssue(r.code, r.message, [...sourcePathPrefix, "region"], r.hint),
+          );
+          return { lines: null };
+        }
+        recordResolved(r.refLabel, r.region);
+        const geom = getRegionGeometry(r.region.adm0A3);
+        if (!geom) {
+          errors.push(
+            makeIssue(
+              "GEOJSON_INVALID",
+              `Bundled Admin-0 geometry missing for "${r.region.adm0A3}".`,
+              [...sourcePathPrefix, "region"],
+            ),
+          );
+          return { lines: null };
+        }
+        const rings = extractRegionExteriorRings(geom);
+        if (rings.length === 0) {
+          errors.push(
+            makeIssue(
+              "GEOJSON_INVALID",
+              `Admin-0 geometry for "${r.region.adm0A3}" has no valid exterior rings.`,
+              [...sourcePathPrefix, "region"],
+            ),
+          );
+          return { lines: null };
+        }
+        return { lines: rings, regionCode: r.region.adm0A3 };
+      }
+      return { lines: null };
+    }
+
+    if (rawSource.kind === "route") {
+      if (parsedSource && parsedSource.kind === "route") {
+        return { lines: [parsedSource.coordinates.map((c) => [c[0], c[1]])] };
+      }
+      return { lines: null };
+    }
+
+    if (rawSource.kind === "geojson") {
+      const rawPath = rawSource.path;
+      if (typeof rawPath === "string" && rawPath.length > 0 && !rawPath.includes("://")) {
+        const geoRes = loadTraceGeoJson(rawPath, options?.scenePath);
+        if (!geoRes.ok) {
+          errors.push(
+            makeIssue(
+              "GEOJSON_INVALID",
+              geoRes.message,
+              [...sourcePathPrefix, "path"],
+              geoRes.hint,
+            ),
+          );
+          return { lines: null };
+        }
+        return { lines: geoRes.lines };
+      }
+    }
+
+    return { lines: null };
+  };
+
   // Helper to check zoom bounds on a look object
   const checkZoomBounds = (
     rawLook: unknown,
@@ -586,6 +721,8 @@ export function validateScene(
   // 3. Camera validation & resolution (Rules 3 & 6)
   const resolvedKeyframes: ResolvedKeyframe[] = [];
   const parsedKeyframes: z.infer<typeof CameraKeyframe>[] = [];
+  let cameraHasError = false;
+  const errCountBeforeCamera = errors.length;
 
   if (!isPlainObject(rawInput.camera)) {
     errors.push(makeIssue("SCHEMA_INVALID", 'Required field "camera" must be an object.', ["camera"]));
@@ -750,6 +887,7 @@ export function validateScene(
       }
     }
   }
+  cameraHasError = errors.length > errCountBeforeCamera;
 
   // 4. Layers validation & resolution in array order (Rules 4, 5, 6, 7)
   const themeRegionDefaults = THEME_REGION_DEFAULTS[parsedTheme];
@@ -758,8 +896,21 @@ export function validateScene(
   const resolvedRegionLayers: ResolvedRegionHighlightLayer[] = [];
   const resolvedTraceLayers: ResolvedTraceLayer[] = [];
   const resolvedCalloutLayers: ResolvedCalloutLayer[] = [];
+  const resolvedInsetLayers: ResolvedInsetLayer[] = [];
   const calloutRegionCodes: string[] = [];
   const seenCalloutRegionCodes = new Set<string>();
+  const calloutRegionNames: string[] = [];
+  const seenCalloutRegionNames = new Set<string>();
+  const recordCalloutRegionNames = (region: RegionMetadata) => {
+    const candidates = [region.name, ...(region.formalName ? [region.formalName] : []), ...(region.aliases ?? [])];
+    for (const raw of candidates) {
+      const trimmed = raw.trim();
+      if (trimmed.length > 0 && !seenCalloutRegionNames.has(trimmed)) {
+        seenCalloutRegionNames.add(trimmed);
+        calloutRegionNames.push(trimmed);
+      }
+    }
+  };
   const parsedLayers: SceneV0Type["layers"] = [];
 
   if (!Array.isArray(rawInput.layers)) {
@@ -862,7 +1013,7 @@ export function validateScene(
         const regionsArr = Array.isArray(rawLayer.regions) ? rawLayer.regions : [];
         for (let rIdx = 0; rIdx < regionsArr.length; rIdx++) {
           const refCheck = RegionRef.safeParse(regionsArr[rIdx]);
-          if (!refCheck.success) continue; // SCHEMA_INVALID already emitted by RegionHighlightLayer.safeParse
+          if (!refCheck.success) continue;
           const r = resolveRegionRef(refCheck.data as RegionRefType, index, { allowAliases });
           if (!r.ok) {
             errors.push(makeIssue(r.code, r.message, [...layerPath, "regions", rIdx], r.hint));
@@ -934,69 +1085,11 @@ export function validateScene(
           );
         }
 
-        // Resolve trace source (runs even if sibling stroke/window field failed)
-        const rawSource = isPlainObject(rawLayer.source) ? rawLayer.source : null;
-        let resolvedTraceLines: [number, number][][] | null = null;
-        let traceRegionCode: string | undefined;
-
-        if (rawSource && rawSource.kind === "regionBorder") {
-          const refCheck = RegionRef.safeParse(rawSource.region);
-          if (refCheck.success) {
-            const r = resolveRegionRef(refCheck.data as RegionRefType, index, { allowAliases });
-            if (!r.ok) {
-              errors.push(
-                makeIssue(r.code, r.message, [...layerPath, "source", "region"], r.hint),
-              );
-            } else {
-              recordResolved(r.refLabel, r.region);
-              traceRegionCode = r.region.adm0A3;
-              const geom = getRegionGeometry(r.region.adm0A3);
-              if (!geom) {
-                errors.push(
-                  makeIssue(
-                    "GEOJSON_INVALID",
-                    `Bundled Admin-0 geometry missing for "${r.region.adm0A3}".`,
-                    [...layerPath, "source", "region"],
-                  ),
-                );
-              } else {
-                const rings = extractRegionExteriorRings(geom);
-                if (rings.length === 0) {
-                  errors.push(
-                    makeIssue(
-                      "GEOJSON_INVALID",
-                      `Admin-0 geometry for "${r.region.adm0A3}" has no valid exterior rings.`,
-                      [...layerPath, "source", "region"],
-                    ),
-                  );
-                } else {
-                  resolvedTraceLines = rings;
-                }
-              }
-            }
-          }
-        } else if (rawSource && rawSource.kind === "route") {
-          if (layerParsed && layerParsed.type === "trace" && layerParsed.source.kind === "route") {
-            resolvedTraceLines = [layerParsed.source.coordinates.map((c) => [c[0], c[1]])];
-          }
-        } else if (rawSource && rawSource.kind === "geojson") {
-          const rawPath = rawSource.path;
-          if (typeof rawPath === "string" && rawPath.length > 0 && !rawPath.includes("://")) {
-            const geoRes = loadTraceGeoJson(rawPath, options?.scenePath);
-            if (!geoRes.ok) {
-              errors.push(
-                makeIssue(
-                  "GEOJSON_INVALID",
-                  geoRes.message,
-                  [...layerPath, "source", "path"],
-                  geoRes.hint,
-                ),
-              );
-            } else {
-              resolvedTraceLines = geoRes.lines;
-            }
-          }
-        }
+        const { lines: resolvedTraceLines, regionCode: traceRegionCode } = resolveTraceSource(
+          rawLayer.source,
+          layerParsed && layerParsed.type === "trace" ? layerParsed.source : null,
+          [...layerPath, "source"],
+        );
 
         if (layerParsed && layerParsed.type === "trace" && resolvedTraceLines !== null) {
           const strokeParsed = parseHexColor(
@@ -1026,7 +1119,6 @@ export function validateScene(
           resolvedTraceLayers.push(resolvedLayer);
         }
       } else if (rawType === "callout") {
-        // Resolve region anchor even if another field on callout (e.g. title) failed
         const rawAnchor = isPlainObject(rawLayer.anchor) ? rawLayer.anchor : null;
         let resolvedAnchorRegion: RegionMetadata | null = null;
 
@@ -1061,13 +1153,13 @@ export function validateScene(
             anchorCoords = [pt[0], pt[1]];
             regionCode = resolvedAnchorRegion.adm0A3;
 
-            // Suppress basemap label for entire scene when callout has a positive visibility window
             if (
               layerParsed.window.end > layerParsed.window.start &&
               !seenCalloutRegionCodes.has(regionCode)
             ) {
               seenCalloutRegionCodes.add(regionCode);
               calloutRegionCodes.push(regionCode);
+              recordCalloutRegionNames(resolvedAnchorRegion);
             }
           }
 
@@ -1090,6 +1182,9 @@ export function validateScene(
           }
         }
       } else if (rawType === "inset") {
+        let insetRect: InsetPixelRect | null = null;
+        let insetPose: ResolvedCameraPose | null = null;
+
         const rawFrame = isPlainObject(rawLayer.frame) ? rawLayer.frame : null;
         if (rawFrame) {
           const fx = rawFrame.x;
@@ -1133,53 +1228,70 @@ export function validateScene(
                   ),
                 );
               } else {
-                checkZoomBounds(rawLayer.look, rect.heightPx, [...layerPath, "look"]);
-                if (
-                  layerParsed &&
-                  layerParsed.type === "inset" &&
-                  "fit" in layerParsed.look
-                ) {
-                  const fitMetas: RegionMetadata[] = [];
-                  let fitRegionFailed = false;
-                  for (let rIdx = 0; rIdx < layerParsed.look.fit.regions.length; rIdx++) {
-                    const r = resolveRegionRef(layerParsed.look.fit.regions[rIdx], index, {
-                      allowAliases,
-                    });
-                    if (!r.ok) {
-                      fitRegionFailed = true;
-                      errors.push(
-                        makeIssue(
-                          r.code,
-                          r.message,
-                          [...layerPath, "look", "fit", "regions", rIdx],
-                          r.hint,
-                        ),
-                      );
-                    } else {
-                      fitMetas.push(r.region);
-                      recordResolved(r.refLabel, r.region);
-                    }
+                insetRect = rect;
+                const zoomOk = checkZoomBounds(rawLayer.look, rect.heightPx, [
+                  ...layerPath,
+                  "look",
+                ]);
+                if (layerParsed && layerParsed.type === "inset") {
+                  if (layerParsed.look.pitch !== 0) {
+                    warnings.push(
+                      makeIssue(
+                        "PITCH_EXPERIMENTAL",
+                        `Non-zero pitch (${layerParsed.look.pitch}°) is experimental in v0.`,
+                        [...layerPath, "look", "pitch"],
+                      ),
+                    );
                   }
-                  if (!fitRegionFailed) {
-                    const fitRes = resolveFitCamera({
-                      regions: fitMetas,
-                      padding: layerParsed.look.fit.padding,
-                      defaultPadding: INSET_DEFAULT_PADDING,
-                      maxZoom: layerParsed.look.fit.maxZoom,
-                      bearing: layerParsed.look.bearing,
-                      pitch: layerParsed.look.pitch,
-                      viewportWidth: rect.widthPx,
-                      viewportHeight: rect.heightPx,
-                    });
-                    if (!fitRes.ok) {
-                      errors.push(
-                        makeIssue(
-                          fitRes.code,
-                          fitRes.message,
-                          [...layerPath, "look", "fit"],
-                          fitRes.hint,
-                        ),
-                      );
+                  if ("center" in layerParsed.look) {
+                    if (zoomOk) {
+                      insetPose = resolveExplicitCameraPose(layerParsed.look, rect.heightPx);
+                    }
+                  } else {
+                    const fitMetas: RegionMetadata[] = [];
+                    let fitRegionFailed = false;
+                    for (let rIdx = 0; rIdx < layerParsed.look.fit.regions.length; rIdx++) {
+                      const r = resolveRegionRef(layerParsed.look.fit.regions[rIdx], index, {
+                        allowAliases,
+                      });
+                      if (!r.ok) {
+                        fitRegionFailed = true;
+                        errors.push(
+                          makeIssue(
+                            r.code,
+                            r.message,
+                            [...layerPath, "look", "fit", "regions", rIdx],
+                            r.hint,
+                          ),
+                        );
+                      } else {
+                        fitMetas.push(r.region);
+                        recordResolved(r.refLabel, r.region);
+                      }
+                    }
+                    if (!fitRegionFailed) {
+                      const fitRes = resolveFitCamera({
+                        regions: fitMetas,
+                        padding: layerParsed.look.fit.padding,
+                        defaultPadding: INSET_DEFAULT_PADDING,
+                        maxZoom: layerParsed.look.fit.maxZoom,
+                        bearing: layerParsed.look.bearing,
+                        pitch: layerParsed.look.pitch,
+                        viewportWidth: rect.widthPx,
+                        viewportHeight: rect.heightPx,
+                      });
+                      if (!fitRes.ok) {
+                        errors.push(
+                          makeIssue(
+                            fitRes.code,
+                            fitRes.message,
+                            [...layerPath, "look", "fit"],
+                            fitRes.hint,
+                          ),
+                        );
+                      } else if (zoomOk) {
+                        insetPose = fitRes.pose;
+                      }
                     }
                   }
                 }
@@ -1187,6 +1299,10 @@ export function validateScene(
             }
           }
         }
+
+        // Resolve optional inset regions (deduplicated, static fill + outline, no dim veil)
+        const insetRegionCodes: string[] = [];
+        const seenInsetRegionCodes = new Set<string>();
         if (Array.isArray(rawLayer.regions)) {
           for (let rIdx = 0; rIdx < rawLayer.regions.length; rIdx++) {
             const refCheck = RegionRef.safeParse(rawLayer.regions[rIdx]);
@@ -1196,11 +1312,21 @@ export function validateScene(
               errors.push(makeIssue(r.code, r.message, [...layerPath, "regions", rIdx], r.hint));
             } else {
               recordResolved(r.refLabel, r.region);
+              if (!seenInsetRegionCodes.has(r.region.adm0A3)) {
+                seenInsetRegionCodes.add(r.region.adm0A3);
+                insetRegionCodes.push(r.region.adm0A3);
+              }
             }
           }
         }
+
+        // Resolve optional static 100% inset traces (scoped trace ids)
+        const resolvedInsetTraces: ResolvedInsetTrace[] = [];
         if (Array.isArray(rawLayer.traces)) {
           const seenTraceIds = new Set<string>();
+          const parsedTraces =
+            layerParsed && layerParsed.type === "inset" ? (layerParsed.traces ?? []) : [];
+
           rawLayer.traces.forEach((tr, tIdx) => {
             if (isPlainObject(tr) && typeof tr.id === "string" && tr.id.length > 0) {
               if (seenTraceIds.has(tr.id)) {
@@ -1215,17 +1341,74 @@ export function validateScene(
               }
               seenTraceIds.add(tr.id);
             }
+            const parsedTr = parsedTraces[tIdx] ?? null;
+            const rawSource = isPlainObject(tr) ? tr.source : null;
+            const { lines, regionCode } = resolveTraceSource(
+              rawSource,
+              parsedTr ? parsedTr.source : null,
+              [...layerPath, "traces", tIdx, "source"],
+            );
+
+            if (parsedTr && lines !== null) {
+              const strokeParsed = parseHexColor(
+                parsedTr.stroke?.color ?? themeTraceDefaults.color,
+              );
+              const strokeWidth = parsedTr.stroke?.width ?? themeTraceDefaults.width;
+              resolvedInsetTraces.push({
+                id: parsedTr.id,
+                sourceKind: parsedTr.source.kind,
+                ...(regionCode ? { regionCode } : {}),
+                stroke: {
+                  color: strokeParsed.rgb,
+                  baseOpacity: themeTraceDefaults.opacity * strokeParsed.alpha,
+                  width: strokeWidth,
+                },
+                geometry: {
+                  type: "MultiLineString",
+                  coordinates: lines.map((part) => part.map((pt) => [pt[0], pt[1]])),
+                },
+              });
+            }
           });
+        }
+
+        if (layerParsed && layerParsed.type === "inset" && insetRect && insetPose) {
+          const resolvedLayer: ResolvedInsetLayer = {
+            type: "inset",
+            id: layerParsed.id,
+            window: { ...layerParsed.window },
+            frame: { ...layerParsed.frame },
+            pixelRect: insetRect,
+            camera: insetPose,
+            regions: insetRegionCodes,
+            regionStyle: {
+              fill: {
+                color: themeRegionDefaults.fillColor,
+                opacity: themeRegionDefaults.fillOpacity,
+              },
+              stroke: {
+                color: themeRegionDefaults.strokeColor,
+                opacity: themeRegionDefaults.strokeOpacity,
+                width: themeRegionDefaults.strokeWidth,
+              },
+            },
+            traces: resolvedInsetTraces,
+            fadeIn: layerParsed.fadeIn,
+            fadeOut: layerParsed.fadeOut,
+          };
+          resolvedLayers.push(resolvedLayer);
+          resolvedInsetLayers.push(resolvedLayer);
         }
       }
     }
   }
 
-  // 5. Tiles & bundled assets validation (BASEMAP_UNSUPPORTED until M3; L3: bundled fonts/glyphs on disk)
+  // 5. Tiles & bundled assets validation (M3: local Protomaps PMTiles + coverage/overzoom check)
   const tilesRes = TilesSchema.safeParse(rawInput.tiles);
   let basemapKind: BasemapKind =
     canvasValid?.background === "transparent" ? "none" : "bundled-natural-earth";
   let resolvedBasemapPath: string | undefined;
+  let pmtilesHeader: PmtilesHeaderSummary | undefined;
 
   if (!tilesRes.success) {
     pushZodIssues(errors, tilesRes.error.issues, rawInput.tiles, ["tiles"]);
@@ -1247,50 +1430,82 @@ export function validateScene(
         options?.cacheDir,
       );
       if (checkAssetsOnDisk) {
-        if (!fs.existsSync(resolvedBasemapPath)) {
+        const hdrRes = readPmtilesHeaderFromFile(resolvedBasemapPath);
+        if (!hdrRes.ok) {
           errors.push(
-            makeIssue(
-              "TILESET_MISSING",
-              `Basemap PMTiles archive not found at "${resolvedBasemapPath}".`,
-              ["tiles", "basemap"],
-              "Check the path relative to the scene file or TERRASTUDIO_CACHE_DIR.",
-            ),
+            makeIssue(hdrRes.code, hdrRes.message, ["tiles", "basemap"], hdrRes.hint),
           );
         } else {
-          try {
-            const fd = fs.openSync(resolvedBasemapPath, "r");
-            try {
-              const headerBuf = Buffer.alloc(8);
-              const bytesRead = fs.readSync(fd, headerBuf, 0, 8, 0);
-              const magic = headerBuf.subarray(0, 7).toString("ascii");
-              if (bytesRead < 8 || magic !== "PMTiles") {
-                errors.push(
-                  makeIssue(
-                    "TILESET_UNREADABLE",
-                    `File "${resolvedBasemapPath}" is not a valid PMTiles archive (invalid magic header).`,
-                    ["tiles", "basemap"],
-                  ),
-                );
-              }
-            } finally {
-              fs.closeSync(fd);
+          const hdr = hdrRes.header;
+          pmtilesHeader = {
+            minZoom: hdr.minZoom,
+            maxZoom: hdr.maxZoom,
+            minLon: hdr.minLon,
+            minLat: hdr.minLat,
+            maxLon: hdr.maxLon,
+            maxLat: hdr.maxLat,
+          };
+
+          // Deterministic §7.2 coverage & overzoom check across encoded frames + durationSeconds + insets
+          if (frameCountValid && dims && !cameraHasError && resolvedKeyframes.length > 0) {
+            const samples: ViewportSample[] = [];
+            for (let i = 0; i < frameCount; i++) {
+              const t = i / canvasValid!.fps;
+              const cam = evaluateCamera(resolvedKeyframes, t, dims.height);
+              samples.push({
+                source: "main",
+                timeSeconds: t,
+                camera: cam,
+                widthPx: dims.width,
+                heightPx: dims.height,
+                bbox: computeViewportBbox(cam, dims.width, dims.height),
+              });
             }
-          } catch {
-            errors.push(
-              makeIssue(
-                "TILESET_UNREADABLE",
-                `Failed to read PMTiles archive "${resolvedBasemapPath}".`,
-                ["tiles", "basemap"],
-              ),
-            );
+            const endCam = evaluateCamera(resolvedKeyframes, durationSeconds, dims.height);
+            samples.push({
+              source: "main",
+              timeSeconds: durationSeconds,
+              camera: endCam,
+              widthPx: dims.width,
+              heightPx: dims.height,
+              bbox: computeViewportBbox(endCam, dims.width, dims.height),
+            });
+            for (const inset of resolvedInsetLayers) {
+              const cam = {
+                center: [inset.camera.center[0], inset.camera.center[1]] as [number, number],
+                zoom: inset.camera.zoom,
+                bearing: inset.camera.bearing,
+                pitch: inset.camera.pitch,
+              };
+              samples.push({
+                source: "inset",
+                insetId: inset.id,
+                camera: cam,
+                widthPx: inset.pixelRect.widthPx,
+                heightPx: inset.pixelRect.heightPx,
+                bbox: computeViewportBbox(cam, inset.pixelRect.widthPx, inset.pixelRect.heightPx),
+              });
+            }
+
+            const covRes = validatePmtilesCoverage(hdr, samples);
+            if (!covRes.ok) {
+              errors.push(
+                makeIssue(
+                  "TILESET_COVERAGE_INCOMPLETE",
+                  covRes.message,
+                  ["tiles", "basemap"],
+                  covRes.hint,
+                ),
+              );
+            }
           }
         }
       }
     }
   }
 
-  // L3: Verify required local bundled fonts, glyphs, and basemap files exist on disk during validate
-  if (checkAssetsOnDisk && basemapKind !== "pmtiles") {
+  // L3: Verify required local bundled fonts, glyphs (and NE basemap files when bundled-natural-earth) exist on disk
+  if (checkAssetsOnDisk) {
     const assetsDir = options?.bundledAssetsDir ?? getBundledAssetPaths().assetsDir;
     const missingBundled = checkBundledAssetsExist(
       assetsDir,
@@ -1342,7 +1557,8 @@ export function validateScene(
     basemap: {
       kind: basemapKind,
       attributionRequired,
-      resolvedPath: resolvedBasemapPath,
+      ...(resolvedBasemapPath ? { resolvedPath: resolvedBasemapPath } : {}),
+      ...(pmtilesHeader ? { pmtilesHeader } : {}),
     },
     camera: {
       keyframes: resolvedKeyframes,
@@ -1351,7 +1567,9 @@ export function validateScene(
     regionLayers: resolvedRegionLayers,
     traceLayers: resolvedTraceLayers,
     calloutLayers: resolvedCalloutLayers,
+    insetLayers: resolvedInsetLayers,
     calloutRegionCodes,
+    calloutRegionNames,
     resolvedRegions,
   };
 

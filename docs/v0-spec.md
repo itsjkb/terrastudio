@@ -234,6 +234,10 @@ Implementation notes that Milestone 1 must honor:
 - A settle timeout (with zero resource errors) is a **hard error** (`SETTLE_TIMEOUT`), not a captured half-drawn frame.
 - On `background: "transparent"`, clear unpainted CSS/page areas to transparent black and omit opaque style background layers so `omitBackground: true` preserves true transparency.
 
+#### Capture-session map lifecycle and asset reuse
+
+To guarantee timestamp-order independence across arbitrary `snapshot` requests without `CrossTileSymbolIndex` placement hysteresis, each `snapshot` timestamp initializes a fresh MapLibre instance inside a single headless Chromium page while reusing local bundled basemap, font, glyph, and PMTiles assets through loopback HTTP caching (`Cache-Control: public, max-age=3600`, bypassed under fault injection) and in-memory server buffering. For multi-frame sequential `render` sessions, reusing a live MapLibre instance across frames is permitted only when every frame still passes the full settle, resource-error, and applied-pose predicates and matches independent fresh-browser `snapshot` PNG SHA-256 checksums on the same `renderEnv`; otherwise each frame uses a fresh MapLibre instance with HTTP cache reuse.
+
 Because time comes from the frame index, a slow GPU or a busy CI runner changes **how long** a render takes, never **what** a frame looks like.
 
 ### 5.4 Future Remotion and HyperFrames adapters
@@ -1090,7 +1094,7 @@ Filesystem write errors creating `--out` or writing PNGs / `snapshot.json` fail 
 - Any timestamp outside `[0, durationSeconds]` fails with `TIME_OUT_OF_RANGE` (exit `1`) before launching Chromium.
 - Numerically identical `--at` timestamps (e.g. `--at 2.5,2.500`) are deduplicated so each distinct timestamp is captured once.
 - If two **distinct** explicit `--at` timestamps format to the **same** 3-decimal filename (e.g. `--at 2.5001,2.5004` both formatting to `cyprus-eastern-med-10s@t2.500.png`), `snapshot` fails before rendering with **`SNAPSHOT_FILENAME_COLLISION`** (exit `1`, reporting the colliding timestamps and formatted filename, with a hint to separate timestamps by at least `0.001 s`).
-- **`--keyframes` self-deduplication:** When `--keyframes` expands a scene’s QA set, if two generated timestamps share a 3-decimal filename (e.g. an authored layer edge at `9.9665` and the last encoded frame `299/30 = 9.9666…`, both formatting to `@t9.967.png`), `--keyframes` deduplicates by formatted filename—**preferring the frame-aligned timestamp** (`i / fps`) over non-frame-aligned edges—and records the exact floating-point `timeSeconds` in `qa/snapshot.json`, so a valid scene’s `--keyframes` never fails with `SNAPSHOT_FILENAME_COLLISION`.
+- **`--keyframes` self-deduplication:** When `--keyframes` expands a scene’s QA set, if two generated timestamps share a 3-decimal filename (e.g. an authored layer edge at `9.9666` and the last encoded frame `299/30 = 9.9666…`, both formatting to `@t9.967.png`), `--keyframes` deduplicates by formatted filename—**preferring the frame-aligned timestamp** (`i / fps`) over non-frame-aligned edges—and records the exact floating-point `timeSeconds` in `qa/snapshot.json`, so a valid scene’s `--keyframes` never fails with `SNAPSHOT_FILENAME_COLLISION`.
 
 **Keyframe snapshot QA workflow** (agents and humans):
 
@@ -1108,14 +1112,14 @@ terrastudio render scene.scene.json --out ./out/cyprus.mp4 --json
 terrastudio render scene.scene.json --out ./out/cyprus-overlay.mov --json
 ```
 
-Seeks every frame, settles, and encodes via **system `ffmpeg`** (configurable via `--ffmpeg <path>` or `TERRASTUDIO_FFMPEG`; fails with `FFMPEG_MISSING` if unavailable, `FFMPEG_FAILED` if `ffmpeg` exits non-zero or lacks a required encoder such as `libx264` or `prores_ks`, and `OUTPUT_WRITE_FAILED` if the output path cannot be written). By default, captured PNG frames stream to `ffmpeg` over stdin (`-f image2pipe -vcodec png -i -`) to avoid temporary disk churn; pass `--frames-dir <dir>` to persist `frame-%05d.png` on disk and encode from that directory. H.264 MP4 encodes explicitly convert RGB to limited-range BT.709 and tag matrix, primaries, transfer, and range (`-vf scale=out_color_matrix=bt709:out_range=tv,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv -colorspace bt709 -color_primaries bt709 -color_trc bt709`) so `ffprobe` reports `bt709` for `color_space`, `color_primaries`, and `color_transfer` with `color_range=tv`, preventing BT.601 palette shifts in NLEs.
+Seeks every frame, settles, and encodes via **system `ffmpeg`** (configurable via `--ffmpeg <path>` or `TERRASTUDIO_FFMPEG`; fails with `FFMPEG_MISSING` if unavailable, `FFMPEG_FAILED` if `ffmpeg` exits non-zero or lacks a required encoder such as `libx264` or `prores_ks`, and `OUTPUT_WRITE_FAILED` if the output path cannot be written). By default, captured PNG frames stream to `ffmpeg` over stdin (`-f image2pipe -vcodec png -i -`) to avoid temporary disk churn; pass `--frames-dir <dir>` to persist `frame-%05d.png` on disk and encode from that directory. Both H.264 MP4 (`libx264`, `-pix_fmt yuv420p`) and ProRes 4444 `.mov` (`prores_ks -profile:v 4 -pix_fmt yuva444p10le`) explicitly convert RGB to limited-range BT.709 and tag matrix, primaries, transfer, and range (`-vf scale=out_color_matrix=bt709:out_range=tv,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv -colorspace bt709 -color_primaries bt709 -color_trc bt709`) so `ffprobe` reports `bt709` for `color_space`, `color_primaries`, and `color_transfer` with `color_range=tv`, preventing BT.601 palette shifts in NLEs. Encoded video writes to a sibling temporary file and atomically renames to `--out` only on success so failures (`SETTLE_TIMEOUT`, `RESOURCE_LOAD_FAILED`, `FFMPEG_FAILED`) never leave partial output or clobber a prior good file.
 
-| Canvas background | Default container | Notes |
-| --- | --- | --- |
-| `theme` | H.264 MP4 (`yuv420p`, BT.709 / TV range) | Drop into any NLE or compositor |
-| `transparent` | ProRes 4444 `.mov` or PNG sequence | Straight-alpha PNGs encoded with alpha for Resolve / Remotion / HyperFrames |
+| Canvas background | Default `--codec` | Container / output | Notes |
+| --- | --- | --- | --- |
+| `theme` | `h264` | `.mp4` (`yuv420p`, BT.709 / TV range) | Drop into any NLE or compositor |
+| `transparent` | `prores4444` | `.mov` (ProRes 4444 alpha, BT.709 / TV range) or `png` sequence directory | Straight-alpha PNGs encoded with alpha for Resolve / Remotion / HyperFrames |
 
-`--codec` may override once Milestone 3 lands. v0 must document the exact FFmpeg invocation and `renderEnv` in `--json` output for reproducibility.
+Flags: `--codec <h264|prores4444|png>` overrides the default (`h264` on a `transparent` canvas, or an `--out` extension mismatching `.mp4` for `h264` / `.mov` for `prores4444`, fails with `USAGE_INVALID` exit `2`; for `--codec png`, `--out` is an output directory receiving `frame-%05d.png`). `--settle-timeout <ms>` (positive integer, default `30000`, invalid value → `USAGE_INVALID` exit `2`) configures the per-frame settle timeout for `snapshot` and `render`. `cache warm` refuses to overwrite its own source archive (comparing resolved real paths) with `OUTPUT_WRITE_FAILED`. v0 records the exact FFmpeg invocation (when applicable) and `renderEnv` in `--json` output for reproducibility.
 
 Success (`--json`, default stdin pipe):
 

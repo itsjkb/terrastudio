@@ -50,14 +50,16 @@ describe("@terrastudio/cli validate & argument contracts", () => {
     expect(json.basemap).toEqual({ kind: "bundled-natural-earth", attributionRequired: false });
   });
 
-  it("rejects fixtures/cyprus-full.scene.json in M2 with ONLY LAYER_TYPE_UNSUPPORTED@layers[3]", async () => {
+  it("validates fixtures/cyprus-full.scene.json in M3 with exit 0 and resolves CY + Cyprus to CYP", async () => {
     const { io, out } = captureIo();
     const code = await runCli(["validate", CYPRUS_FULL_PATH, "--json"], io);
-    expect(code).toBe(1);
+    expect(code).toBe(0);
     const json = JSON.parse(out.join("\n"));
-    expect(json.ok).toBe(false);
-    expect(json.errors.map((e: { code: string; path: string }) => `${e.code}@${e.path}`)).toEqual([
-      "LAYER_TYPE_UNSUPPORTED@layers[3]",
+    expect(json.ok).toBe(true);
+    expect(json.id).toBe("cyprus-eastern-med-10s");
+    expect(json.resolvedRegions).toEqual([
+      { ref: "CY", adm0A3: "CYP", name: "Cyprus" },
+      { ref: "Cyprus", adm0A3: "CYP", name: "Cyprus" },
     ]);
   });
 

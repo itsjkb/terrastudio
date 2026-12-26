@@ -78,17 +78,45 @@ export type {
 } from "./trace.js";
 
 export {
+  buildPmtilesV3Buffer,
+  computeTileCoverFromSamples,
+  computeViewportBbox,
+  NodeFilePmtilesSource,
+  nodePmtilesDecompress,
+  openLocalPmtiles,
+  readPmtilesHeaderFromFile,
+  validatePmtilesCoverage,
+} from "./pmtiles.js";
+export type {
+  BuildPmtilesOptions,
+  CoverageCheckResult,
+  LonLatInterval,
+  PmtilesTileInput,
+  ReadPmtilesHeaderResult,
+  SceneTileCover,
+  TileCoord,
+  ViewportBbox,
+  ViewportSample,
+} from "./pmtiles.js";
+
+export {
+  getDefaultCacheDir,
   M1_SUPPORTED_LAYER_TYPES,
   M1_SUPPORTED_THEMES,
   M2_SUPPORTED_LAYER_TYPES,
   M2_SUPPORTED_THEMES,
+  M3_SUPPORTED_LAYER_TYPES,
+  M3_SUPPORTED_THEMES,
   resolveBasemapPath,
   THEME_REGION_DEFAULTS,
   validateScene,
 } from "./validate.js";
 export type {
   BasemapKind,
+  PmtilesHeaderSummary,
   ResolvedCalloutLayer,
+  ResolvedInsetLayer,
+  ResolvedInsetTrace,
   ResolvedKeyframe,
   ResolvedLayer,
   ResolvedRegionEntry,
@@ -101,7 +129,12 @@ export type {
   ValidateSummary,
 } from "./validate.js";
 
-export { createClock } from "./clock.js";
+export {
+  computeSceneViewportSamples,
+  computeTileCover,
+  createClock,
+  evaluateCamera,
+} from "./clock.js";
 export type {
   CalloutState,
   CameraState,
@@ -109,6 +142,8 @@ export type {
   FrameState,
   GeographicLayerRef,
   InsetState,
+  InsetTraceState,
+  OverlayLayerRef,
   RegionLayerState,
   Seconds,
   TraceLayerState,

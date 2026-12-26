@@ -5,13 +5,21 @@ import {
   clampMercatorY,
   computeWindowOpacity,
   evaluateEasing,
+  type InsetPixelRect,
   mercatorToLngLat,
   normalizeBearing,
   shortestArcDelta,
 } from "./math.js";
+import {
+  computeTileCoverFromSamples,
+  computeViewportBbox,
+  type SceneTileCover,
+  type ViewportSample,
+} from "./pmtiles.js";
 import { sliceTraceGeometry } from "./trace.js";
 import type {
   ResolvedCalloutLayer,
+  ResolvedInsetLayer,
   ResolvedKeyframe,
   ResolvedRegionHighlightLayer,
   ResolvedScene,
@@ -72,12 +80,37 @@ export interface CalloutState {
   placement: "above" | "below" | "left" | "right";
 }
 
+export interface InsetTraceState {
+  id: string;
+  stroke: {
+    color: string; // #RRGGBB
+    opacity: number; // AA/255
+    width: number;
+  };
+  geometry: MultiLineString; // static 100% drawn geometry
+}
+
 export interface InsetState {
   id: string;
+  visible: boolean;
+  opacity: number; // window fadeIn/fadeOut ramp in [0, 1]
+  pixelRect: InsetPixelRect;
+  camera: CameraState;
+  regions: string[]; // deduplicated ADM0_A3 codes
+  regionStyle: {
+    fill: { color: string; opacity: number };
+    stroke: { color: string; opacity: number; width: number };
+  };
+  traces: InsetTraceState[];
 }
 
 export interface GeographicLayerRef {
   type: "regionHighlight" | "trace";
+  id: string;
+}
+
+export interface OverlayLayerRef {
+  type: "callout" | "inset";
   id: string;
 }
 
@@ -87,6 +120,8 @@ export interface FrameState {
   camera: CameraState;
   /** Authored scene z-order across regionHighlight and trace layers. */
   geographicLayerOrder: GeographicLayerRef[];
+  /** Authored scene z-order across callout and inset overlay layers. */
+  overlayLayerOrder: OverlayLayerRef[];
   regions: RegionLayerState[];
   traces: TraceLayerState[];
   callouts: CalloutState[];
@@ -111,7 +146,7 @@ function isWindowActive(
     : t >= window.start && t < window.end;
 }
 
-function evaluateCamera(
+export function evaluateCamera(
   keyframes: ResolvedKeyframe[],
   t: number,
   viewportHeightPx: number,
@@ -291,12 +326,57 @@ function evaluateCalloutLayer(
   };
 }
 
+function evaluateInsetLayer(
+  layer: ResolvedInsetLayer,
+  timeSeconds: number,
+  durationSeconds: number,
+): InsetState {
+  const opacity = computeWindowOpacity(
+    timeSeconds,
+    layer.window,
+    durationSeconds,
+    layer.fadeIn,
+    layer.fadeOut,
+  );
+  return {
+    id: layer.id,
+    visible: opacity > 0,
+    opacity,
+    pixelRect: { ...layer.pixelRect },
+    camera: cloneCamera(layer.camera),
+    regions: [...layer.regions],
+    regionStyle: {
+      fill: { ...layer.regionStyle.fill },
+      stroke: { ...layer.regionStyle.stroke },
+    },
+    traces: layer.traces.map((tr) => ({
+      id: tr.id,
+      stroke: {
+        color: tr.stroke.color,
+        opacity: tr.stroke.baseOpacity,
+        width: tr.stroke.width,
+      },
+      geometry: {
+        type: "MultiLineString",
+        coordinates: tr.geometry.coordinates.map((part) => part.map((pt) => [pt[0], pt[1]])),
+      },
+    })),
+  };
+}
+
 export function createClock(scene: ResolvedScene): ClockCore {
   const { durationSeconds, fps, frameCount, height } = scene.canvas;
   const geographicLayerOrder: GeographicLayerRef[] = scene.layers
     .filter(
       (l): l is ResolvedRegionHighlightLayer | ResolvedTraceLayer =>
         l.type === "regionHighlight" || l.type === "trace",
+    )
+    .map((l) => ({ type: l.type, id: l.id }));
+
+  const overlayLayerOrder: OverlayLayerRef[] = scene.layers
+    .filter(
+      (l): l is ResolvedCalloutLayer | ResolvedInsetLayer =>
+        l.type === "callout" || l.type === "inset",
     )
     .map((l) => ({ type: l.type, id: l.id }));
 
@@ -323,17 +403,81 @@ export function createClock(scene: ResolvedScene): ClockCore {
       const callouts = scene.calloutLayers.map((layer) =>
         evaluateCalloutLayer(layer, timeSeconds, durationSeconds),
       );
+      const insets = scene.insetLayers.map((layer) =>
+        evaluateInsetLayer(layer, timeSeconds, durationSeconds),
+      );
 
       return {
         timeSeconds,
         frameIndex: Math.round(timeSeconds * fps),
         camera,
         geographicLayerOrder: geographicLayerOrder.map((ref) => ({ ...ref })),
+        overlayLayerOrder: overlayLayerOrder.map((ref) => ({ ...ref })),
         regions,
         traces,
         callouts,
-        insets: [],
+        insets,
       };
     },
   };
+}
+
+/**
+ * Deterministic §7.2 sample set shared identically by `validate` and `cache warm`:
+ * - Every encoded frame t = i / fps (i = 0 .. frameCount - 1) on the main canvas
+ * - t = durationSeconds on the main canvas
+ * - Each inset's static viewport
+ */
+export function computeSceneViewportSamples(scene: ResolvedScene): ViewportSample[] {
+  const { width, height, fps, frameCount, durationSeconds } = scene.canvas;
+  const samples: ViewportSample[] = [];
+
+  for (let i = 0; i < frameCount; i++) {
+    const t = i / fps;
+    const camera = evaluateCamera(scene.camera.keyframes, t, height);
+    samples.push({
+      source: "main",
+      timeSeconds: t,
+      camera,
+      widthPx: width,
+      heightPx: height,
+      bbox: computeViewportBbox(camera, width, height),
+    });
+  }
+
+  const endCamera = evaluateCamera(scene.camera.keyframes, durationSeconds, height);
+  samples.push({
+    source: "main",
+    timeSeconds: durationSeconds,
+    camera: endCamera,
+    widthPx: width,
+    heightPx: height,
+    bbox: computeViewportBbox(endCamera, width, height),
+  });
+
+  for (const inset of scene.insetLayers) {
+    const cam = cloneCamera(inset.camera);
+    samples.push({
+      source: "inset",
+      insetId: inset.id,
+      camera: cam,
+      widthPx: inset.pixelRect.widthPx,
+      heightPx: inset.pixelRect.heightPx,
+      bbox: computeViewportBbox(cam, inset.pixelRect.widthPx, inset.pixelRect.heightPx),
+    });
+  }
+
+  return samples;
+}
+
+/**
+ * Compute deterministic tile cover for a resolved scene using the §7.2 sample set
+ * (shared identically between `validate` coverage analysis and `terrastudio cache warm`).
+ */
+export function computeTileCover(
+  scene: ResolvedScene,
+  options?: { minZoom?: number; maxZoom?: number },
+): SceneTileCover {
+  const samples = computeSceneViewportSamples(scene);
+  return computeTileCoverFromSamples(samples, options);
 }

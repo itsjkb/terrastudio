@@ -11,12 +11,17 @@ import {
 } from "@terrastudio/core";
 import { getRegionGeometry } from "@terrastudio/data";
 import {
+  type AttributionDiagnostic,
+  buildInsetStyle,
   buildStyle,
   type CalloutDiagnostic,
   type CapturePageBridge,
+  type InsetDiagnostic,
+  type PmtilesBasemapOptions,
   type ResourceErrorRecord,
 } from "@terrastudio/driver";
 import type { MultiPolygon, Polygon } from "geojson";
+import type { StyleSpecification } from "maplibre-gl";
 import { chromium } from "playwright";
 import { type FaultResponse, startLoopbackAssetServer } from "./server.js";
 
@@ -40,6 +45,8 @@ export interface SnapshotEntry {
   seekedCamera: CameraState;
   appliedCamera: CameraState;
   callouts: CalloutDiagnostic[];
+  insets: InsetDiagnostic[];
+  attribution: AttributionDiagnostic | null;
 }
 
 export interface SnapshotManifest {
@@ -56,6 +63,19 @@ export interface ParsedTimestampItem {
   filename: string;
 }
 
+export interface CapturedFrameResult {
+  timeSeconds: number;
+  frameIndex: number;
+  pngBuffer: Buffer;
+  sha256: string;
+  settleMs: number;
+  seekedCamera: CameraState;
+  appliedCamera: CameraState;
+  callouts: CalloutDiagnostic[];
+  insets: InsetDiagnostic[];
+  attribution: AttributionDiagnostic | null;
+}
+
 export function resolveGlPolicy(cliFlag?: string, envVal = process.env.TERRASTUDIO_GL): GlPolicy {
   const raw = cliFlag ?? envVal ?? "auto";
   if (raw === "auto" || raw === "gpu" || raw === "swiftshader") {
@@ -66,6 +86,28 @@ export function resolveGlPolicy(cliFlag?: string, envVal = process.env.TERRASTUD
     `Invalid --gl value "${raw}"; expected "auto", "gpu", or "swiftshader".`,
     { exitCode: 2, hint: "Pass --gl auto, --gl gpu, or --gl swiftshader." },
   );
+}
+
+export const MAX_SETTLE_TIMEOUT_MS = 2_147_483_647;
+
+export function parseSettleTimeoutMs(raw?: string): number {
+  if (raw === undefined) return 30_000;
+  if (!/^\d+$/.test(raw.trim())) {
+    throw new TerraStudioError(
+      "USAGE_INVALID",
+      `Invalid --settle-timeout value "${raw}"; expected a positive integer in milliseconds.`,
+      { exitCode: 2 },
+    );
+  }
+  const ms = Number.parseInt(raw.trim(), 10);
+  if (!Number.isFinite(ms) || ms < 1 || ms > MAX_SETTLE_TIMEOUT_MS) {
+    throw new TerraStudioError(
+      "USAGE_INVALID",
+      `Invalid --settle-timeout value "${raw}"; must be in [1, ${MAX_SETTLE_TIMEOUT_MS}] ms.`,
+      { exitCode: 2 },
+    );
+  }
+  return ms;
 }
 
 export function parseAtTimestamps(
@@ -148,17 +190,28 @@ export function parseAtTimestamps(
   return items;
 }
 
-export interface SnapshotRunOptions {
+export interface CaptureSessionOptions {
   resolved: ResolvedScene;
-  timestamps: ParsedTimestampItem[];
-  outDir: string;
   glPolicy: GlPolicy;
   settleTimeoutMs?: number;
-  /** Test hooks for M1/M2 E2E fault & pose verification. */
+  /**
+   * When true (used by sequential `render`), reuses static inset MapLibre instances across frames
+   * and reuses the main MapLibre instance when the camera pose is unchanged (or basemap is "none")
+   * for zero-drift speedups while preserving bit-identical SHA-256 checksums.
+   */
+  reuseStaticInstances?: boolean;
+  /** Test hooks for M1–M3 E2E fault, timeout & pose verification. */
   faultInjector?: (pathname: string) => FaultResponse | null;
   simulateBenignAbort?: boolean;
   simulateExternalOriginUrl?: string;
   overrideCameraAfterJump?: Partial<CameraState>;
+  overrideInsetCameraAfterJump?: Record<string, Partial<CameraState>>;
+  forceUnsettledMapId?: string;
+}
+
+export interface SnapshotRunOptions extends CaptureSessionOptions {
+  timestamps: ParsedTimestampItem[];
+  outDir: string;
 }
 
 function getChromiumArgs(glPolicy: GlPolicy): string[] {
@@ -182,7 +235,18 @@ function getChromiumArgs(glPolicy: GlPolicy): string[] {
   return [...common, "--enable-webgl", "--ignore-gpu-blocklist"];
 }
 
-function preflightOutputDir(absOutDir: string): void {
+function camerasEqual(a: CameraState | null, b: CameraState): boolean {
+  if (!a) return false;
+  return (
+    a.center[0] === b.center[0] &&
+    a.center[1] === b.center[1] &&
+    a.zoom === b.zoom &&
+    a.bearing === b.bearing &&
+    a.pitch === b.pitch
+  );
+}
+
+export function preflightOutputDir(absOutDir: string): void {
   try {
     if (fs.existsSync(absOutDir)) {
       const stat = fs.statSync(absOutDir);
@@ -192,7 +256,6 @@ function preflightOutputDir(absOutDir: string): void {
       fs.accessSync(absOutDir, fs.constants.W_OK);
       return;
     }
-    // Check nearest existing ancestor is a writable directory (without creating --out before capture succeeds)
     let cur = path.dirname(absOutDir);
     while (!fs.existsSync(cur)) {
       const parent = path.dirname(cur);
@@ -213,40 +276,61 @@ function preflightOutputDir(absOutDir: string): void {
   }
 }
 
-export async function runSnapshot(options: SnapshotRunOptions): Promise<SnapshotManifest> {
-  const { resolved, timestamps, outDir, glPolicy } = options;
-  const absOutDir = path.resolve(outDir);
+export interface CaptureSession {
+  readonly renderEnv: RenderEnv;
+  captureTime(timeSeconds: number, frameIndex?: number): Promise<CapturedFrameResult>;
+  close(): Promise<void>;
+}
 
-  // L8: Fail fast with OUTPUT_WRITE_FAILED before launching Chromium if --out is unwritable/file
-  preflightOutputDir(absOutDir);
-
+/**
+ * Shared headless Chromium + MapLibre 5.24.2 capture session used by both `snapshot` and `render`.
+ */
+export async function createCaptureSession(
+  options: CaptureSessionOptions,
+): Promise<CaptureSession> {
+  const { resolved, glPolicy } = options;
   const clock = createClock(resolved);
+  const settleTimeoutMs = options.settleTimeoutMs ?? 30_000;
+  const reuseStaticInstances = Boolean(options.reuseStaticInstances);
 
-  // Pre-collect geometries referenced by scene regionHighlight layers
+  // Pre-collect geometries referenced by regionHighlight AND inset layers
   const geometryByCode: Record<string, Polygon | MultiPolygon> = {};
-  for (const layer of resolved.regionLayers) {
-    for (const code of layer.regions) {
-      if (!geometryByCode[code]) {
-        const geom = getRegionGeometry(code);
-        if (!geom) {
-          throw new TerraStudioError(
-            "RESOURCE_LOAD_FAILED",
-            `Missing bundled Admin-0 geometry for "${code}".`,
-          );
-        }
-        geometryByCode[code] = geom;
+  const collectCode = (code: string) => {
+    if (!geometryByCode[code]) {
+      const geom = getRegionGeometry(code);
+      if (!geom) {
+        throw new TerraStudioError(
+          "RESOURCE_LOAD_FAILED",
+          `Missing bundled Admin-0 geometry for "${code}".`,
+        );
       }
+      geometryByCode[code] = geom;
     }
+  };
+  for (const layer of resolved.regionLayers) {
+    for (const code of layer.regions) collectCode(code);
+  }
+  for (const inset of resolved.insetLayers) {
+    for (const code of inset.regions) collectCode(code);
   }
 
   const server = await startLoopbackAssetServer({
     width: resolved.canvas.width,
     height: resolved.canvas.height,
     background: resolved.canvas.background,
+    pmtilesPath: resolved.basemap.kind === "pmtiles" ? resolved.basemap.resolvedPath : undefined,
     faultInjector: options.faultInjector,
   });
 
-  // Build base style once (polygon-clipping dim masks & static label clearances computed once per scene)
+  const pmtilesBasemap: PmtilesBasemapOptions | undefined =
+    resolved.basemap.kind === "pmtiles"
+      ? {
+          url: `pmtiles://${server.origin}/tiles/basemap.pmtiles`,
+          minZoom: resolved.basemap.pmtilesHeader?.minZoom,
+          maxZoom: resolved.basemap.pmtilesHeader?.maxZoom,
+        }
+      : undefined;
+
   const initialFrame = clock.seek(0);
   const baseStyle = buildStyle({
     theme: resolved.theme,
@@ -255,14 +339,31 @@ export async function runSnapshot(options: SnapshotRunOptions): Promise<Snapshot
     land: `${server.origin}/assets/basemap/land.geojson`,
     boundaries: `${server.origin}/assets/basemap/boundaries.geojson`,
     labels: `${server.origin}/assets/basemap/labels.geojson`,
+    pmtilesBasemap,
     regionLayers: resolved.regionLayers,
     traceLayers: resolved.traceLayers,
     calloutRegionCodes: resolved.calloutRegionCodes,
+    calloutRegionNames: resolved.calloutRegionNames,
     geographicLayerOrder: initialFrame.geographicLayerOrder,
     regions: initialFrame.regions,
     traces: initialFrame.traces,
     geometryByCode,
   });
+
+  // Prebuild static inset styles once per scene
+  const insetStyles: Record<string, StyleSpecification> = {};
+  for (const insetState of initialFrame.insets) {
+    insetStyles[insetState.id] = buildInsetStyle({
+      theme: resolved.theme,
+      background: resolved.canvas.background,
+      glyphs: `${server.origin}/assets/glyphs/{fontstack}/{range}.pbf`,
+      land: `${server.origin}/assets/basemap/land.geojson`,
+      boundaries: `${server.origin}/assets/basemap/boundaries.geojson`,
+      pmtilesBasemap,
+      inset: insetState,
+      geometryByCode,
+    });
+  }
 
   function styleForFrame(frame: FrameState) {
     const paintByLayerId = new Map<string, Record<string, unknown>>();
@@ -302,15 +403,13 @@ export async function runSnapshot(options: SnapshotRunOptions): Promise<Snapshot
   });
 
   const networkErrors: ResourceErrorRecord[] = [];
-  const capturedBuffers: Array<{
-    item: ParsedTimestampItem;
-    buffer: Buffer;
-    sha256: string;
-    settleMs: number;
-    seekedCamera: CameraState;
-    appliedCamera: CameraState;
-    callouts: CalloutDiagnostic[];
-  }> = [];
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    await browser.close().catch(() => {});
+    await server.close().catch(() => {});
+  };
 
   try {
     const context = await browser.newContext({
@@ -371,7 +470,7 @@ export async function runSnapshot(options: SnapshotRunOptions): Promise<Snapshot
       const url = req.url();
       const errorText = req.failure()?.errorText ?? "requestfailed";
       // §5.3 M7: page-initiated AbortController cancellations (ERR_ABORTED) on superseded tiles
-      // are non-fatal unless MapLibre emits an error or it's an external origin block (already recorded above).
+      // are non-fatal unless MapLibre emits an error or it's an external origin block.
       if (errorText.includes("ERR_ABORTED")) {
         return;
       }
@@ -392,7 +491,9 @@ export async function runSnapshot(options: SnapshotRunOptions): Promise<Snapshot
     });
 
     await page.goto(`${server.origin}/index.html`, { waitUntil: "domcontentloaded" });
-    await page.waitForFunction(() => Boolean((window as unknown as { __TERRASTUDIO__?: unknown }).__TERRASTUDIO__));
+    await page.waitForFunction(() =>
+      Boolean((window as unknown as { __TERRASTUDIO__?: unknown }).__TERRASTUDIO__),
+    );
 
     if (options.simulateBenignAbort) {
       await page.evaluate(async (assetUrl: string) => {
@@ -410,20 +511,28 @@ export async function runSnapshot(options: SnapshotRunOptions): Promise<Snapshot
     }
 
     let renderEnv: RenderEnv | null = null;
+    let mainInitialized = false;
+    let lastMainCamera: CameraState | null = null;
 
-    // Seek, apply, settle, verify, and capture each requested timestamp independently (§8.2: order must not matter).
-    // The single browser page reuses cached local basemap/font/glyph assets from Chromium's HTTP cache while
-    // initializing a fresh MapLibre instance per timestamp to prevent CrossTileSymbolIndex order hysteresis.
-    for (const item of timestamps) {
-      const state: FrameState = clock.seek(item.timeSeconds);
+    async function ensureMainInitialized(state: FrameState): Promise<void> {
+      const canReuseMain =
+        reuseStaticInstances &&
+        mainInitialized &&
+        (resolved.basemap.kind === "none" || camerasEqual(lastMainCamera, state.camera));
+
+      if (canReuseMain) return;
 
       const initPayload = {
         theme: resolved.theme,
+        preset: resolved.canvas.preset,
+        attributionRequired: resolved.basemap.attributionRequired,
         style: styleForFrame(state) as unknown,
+        insetStyles: (mainInitialized ? undefined : insetStyles) as unknown,
         initialCamera: state.camera,
         width: resolved.canvas.width,
         height: resolved.canvas.height,
-        settleTimeoutMs: options.settleTimeoutMs ?? 30_000,
+        settleTimeoutMs,
+        preserveInsets: reuseStaticInstances && mainInitialized,
       };
 
       const initRes = await page.evaluate(
@@ -457,82 +566,142 @@ export async function runSnapshot(options: SnapshotRunOptions): Promise<Snapshot
         }
       }
 
-      const frameRes = await page.evaluate(
-        async ({ frameState, overrideCam }) => {
+      mainInitialized = true;
+      lastMainCamera = state.camera;
+    }
+
+    // Initialize once up front so renderEnv is known immediately on session creation
+    await ensureMainInitialized(initialFrame);
+
+    return {
+      get renderEnv(): RenderEnv {
+        return renderEnv!;
+      },
+      async captureTime(timeSeconds: number, frameIndexOverride?: number): Promise<CapturedFrameResult> {
+        const state: FrameState = clock.seek(timeSeconds);
+        await ensureMainInitialized(state);
+
+        const frameRes = await page.evaluate(
+          async ({ frameState, overrideCam, overrideInsetCam, forceUnsettled }) => {
+            const bridge = (window as unknown as { __TERRASTUDIO__: CapturePageBridge })
+              .__TERRASTUDIO__;
+            return bridge.renderFrame(frameState, {
+              overrideCameraAfterJump: overrideCam,
+              overrideInsetCameraAfterJump: overrideInsetCam,
+              forceUnsettledMapId: forceUnsettled,
+            });
+          },
+          {
+            frameState: state,
+            overrideCam: options.overrideCameraAfterJump,
+            overrideInsetCam: options.overrideInsetCameraAfterJump,
+            forceUnsettled: options.forceUnsettledMapId,
+          },
+        );
+
+        const driverErrors = await page.evaluate(() => {
           const bridge = (window as unknown as { __TERRASTUDIO__: CapturePageBridge })
             .__TERRASTUDIO__;
-          return bridge.renderFrame(frameState, { overrideCameraAfterJump: overrideCam });
-        },
-        { frameState: state, overrideCam: options.overrideCameraAfterJump },
-      );
+          return bridge.getResourceErrors();
+        });
 
-      const driverErrors = await page.evaluate(() => {
-        const bridge = (window as unknown as { __TERRASTUDIO__: CapturePageBridge }).__TERRASTUDIO__;
-        return bridge.getResourceErrors();
-      });
+        const allErrors = [...networkErrors, ...driverErrors];
+        if (allErrors.length > 0) {
+          const first = allErrors[0];
+          throw new TerraStudioError(
+            "RESOURCE_LOAD_FAILED",
+            `Required resource failed (${first.kind}): ${first.message}`,
+          );
+        }
 
-      const allErrors = [...networkErrors, ...driverErrors];
-      if (allErrors.length > 0) {
-        const first = allErrors[0];
-        throw new TerraStudioError(
-          "RESOURCE_LOAD_FAILED",
-          `Required resource failed (${first.kind}): ${first.message}`,
-        );
-      }
+        if (!frameRes.ok) {
+          throw new TerraStudioError(frameRes.code, frameRes.message);
+        }
 
-      if (!frameRes.ok) {
-        throw new TerraStudioError(frameRes.code, frameRes.message);
-      }
+        lastMainCamera = state.camera;
 
-      // Single capture path (§5.3 M9): straight-alpha PNG, zero extra unpremultiply
-      const pngBuffer = await page.screenshot({
-        type: "png",
-        omitBackground: resolved.canvas.background === "transparent",
-        scale: "css",
-        animations: "disabled",
-      });
+        // Single capture path (§5.3 M9): straight-alpha PNG, zero extra unpremultiply
+        const pngBuffer = await page.screenshot({
+          type: "png",
+          omitBackground: resolved.canvas.background === "transparent",
+          scale: "css",
+          animations: "disabled",
+        });
 
-      // Final post-screenshot resource error check
-      if (networkErrors.length > 0) {
-        const first = networkErrors[0];
-        throw new TerraStudioError(
-          "RESOURCE_LOAD_FAILED",
-          `Required resource failed (${first.kind}): ${first.message}`,
-        );
-      }
+        if (networkErrors.length > 0) {
+          const first = networkErrors[0];
+          throw new TerraStudioError(
+            "RESOURCE_LOAD_FAILED",
+            `Required resource failed (${first.kind}): ${first.message}`,
+          );
+        }
 
-      const sha256 = crypto.createHash("sha256").update(pngBuffer).digest("hex");
-      capturedBuffers.push({
-        item,
-        buffer: pngBuffer,
-        sha256,
-        settleMs: frameRes.settleMs,
-        seekedCamera: state.camera,
-        appliedCamera: frameRes.appliedCamera,
-        callouts: frameRes.callouts,
-      });
+        const sha256 = crypto.createHash("sha256").update(pngBuffer).digest("hex");
+        return {
+          timeSeconds,
+          frameIndex: frameIndexOverride ?? state.frameIndex,
+          pngBuffer,
+          sha256,
+          settleMs: frameRes.settleMs,
+          seekedCamera: state.camera,
+          appliedCamera: frameRes.appliedCamera,
+          callouts: frameRes.callouts,
+          insets: frameRes.insets,
+          attribution: frameRes.attribution,
+        };
+      },
+      close,
+    };
+  } catch (err) {
+    await close();
+    throw err;
+  }
+}
+
+export async function runSnapshot(options: SnapshotRunOptions): Promise<SnapshotManifest> {
+  const { resolved, timestamps, outDir } = options;
+  const absOutDir = path.resolve(outDir);
+
+  // L8: Fail fast with OUTPUT_WRITE_FAILED before launching Chromium if --out is unwritable/file
+  preflightOutputDir(absOutDir);
+
+  const session = await createCaptureSession({
+    ...options,
+    // Independent snapshot timestamps always use fresh MapLibre instances for order-independence
+    reuseStaticInstances: false,
+  });
+
+  const capturedBuffers: Array<{
+    item: ParsedTimestampItem;
+    frame: CapturedFrameResult;
+  }> = [];
+
+  try {
+    for (const item of timestamps) {
+      const frame = await session.captureTime(item.timeSeconds);
+      capturedBuffers.push({ item, frame });
     }
 
-    if (!renderEnv) {
-      throw new TerraStudioError("RESOURCE_LOAD_FAILED", "No frames were captured.");
-    }
+    const renderEnv = session.renderEnv;
 
     // Write PNGs and snapshot.json only after every timestamp succeeds (zero partial PNGs on error)
     const snapshotEntries: SnapshotEntry[] = [];
     try {
       fs.mkdirSync(absOutDir, { recursive: true });
-      for (const cap of capturedBuffers) {
-        const filePath = path.join(absOutDir, cap.item.filename);
-        fs.writeFileSync(filePath, cap.buffer);
+      for (const { item, frame } of capturedBuffers) {
+        const filePath = path.join(absOutDir, item.filename);
+        fs.writeFileSync(filePath, frame.pngBuffer);
         snapshotEntries.push({
-          timeSeconds: cap.item.timeSeconds,
-          filename: cap.item.filename,
+          timeSeconds: item.timeSeconds,
+          filename: item.filename,
           path: filePath,
-          sha256: cap.sha256,
-          settleMs: cap.settleMs,
-          seekedCamera: cap.seekedCamera,
-          appliedCamera: cap.appliedCamera,
-          callouts: cap.callouts,
+          sha256: frame.sha256,
+          settleMs: frame.settleMs,
+          seekedCamera: frame.seekedCamera,
+          appliedCamera: frame.appliedCamera,
+          callouts: frame.callouts,
+          insets: frame.insets,
+          attribution: frame.attribution,
         });
       }
 
@@ -555,7 +724,6 @@ export async function runSnapshot(options: SnapshotRunOptions): Promise<Snapshot
       );
     }
   } finally {
-    await browser.close();
-    await server.close();
+    await session.close();
   }
 }
