@@ -350,10 +350,10 @@ describe("@terrastudio/core validateScene — Milestone 1 golden error lists", (
     }
   });
 
-  it("M1: rejects tiles.basemap in Milestone 1 validate with BASEMAP_UNSUPPORTED", () => {
+  it("M1: rejects tiles.basemap under M1 options with BASEMAP_UNSUPPORTED", () => {
     const raw = loadFixture("cyprus-m1.scene.json");
     raw.tiles = { basemap: "./local-extract.pmtiles" };
-    const res = validateScene(raw);
+    const res = validateScene(raw, { allowExternalBasemap: false });
     expect(res.ok).toBe(false);
     if (res.ok) return;
     expect(res.errors.map((e) => `${e.code}@${e.path}`)).toEqual([

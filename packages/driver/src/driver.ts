@@ -1,5 +1,6 @@
 import type { CameraState, FrameState } from "@terrastudio/core";
 import type { Map as MapLibreMap, StyleSpecification } from "maplibre-gl";
+import { Protocol as PmtilesProtocol } from "pmtiles";
 import { type CalloutDiagnostic, renderCallouts } from "./callout-overlay.js";
 import { applyFrameLayers } from "./style-builder.js";
 import type { ThemeId } from "./themes/index.js";
@@ -61,18 +62,40 @@ export class CaptureDriverError extends Error {
 
 export interface MapLibreConstructorModule {
   Map: new (options: Record<string, unknown>) => MapLibreMap;
+  addProtocol?: (
+    customProtocol: string,
+    loadFn: (params: unknown, abortController: AbortController) => Promise<unknown>,
+  ) => void;
   version?: string;
+}
+
+let pmtilesProtocolRegistered = false;
+
+/**
+ * Register the PMTiles protocol once globally on MapLibre GL JS (v4+ promise API).
+ */
+export function ensurePmtilesProtocol(maplibregl: MapLibreConstructorModule): void {
+  if (pmtilesProtocolRegistered) return;
+  if (typeof maplibregl.addProtocol === "function") {
+    const protocol = new PmtilesProtocol();
+    maplibregl.addProtocol("pmtiles", protocol.tile as (params: unknown, abortController: AbortController) => Promise<unknown>);
+    pmtilesProtocolRegistered = true;
+  }
 }
 
 export interface DriverInitOptions {
   mapId?: string;
   theme?: ThemeId;
   container: HTMLElement;
+  /** Optional dedicated overlay root for callouts (defaults to container). */
+  overlayContainer?: HTMLElement;
   style: StyleSpecification;
   initialCamera?: CameraState;
   maplibregl: MapLibreConstructorModule;
   settleTimeoutMs?: number;
   requiredFontWeights?: readonly number[];
+  /** Skip font verification on secondary inset maps when already verified on main page. */
+  skipFontVerification?: boolean;
 }
 
 export function verifyAppliedCameraPose(
@@ -130,19 +153,27 @@ export class TerraStudioMapDriver {
   readonly mapId: string;
   readonly theme: ThemeId;
   readonly map: MapLibreMap;
+  private readonly overlayContainer: HTMLElement;
   private readonly maplibregl: MapLibreConstructorModule;
   private readonly settleTimeoutMs: number;
   private readonly requiredFontWeights: readonly number[];
   private readonly resourceErrors: ResourceErrorRecord[] = [];
-  private fontsVerified = false;
+  private readonly onContextLost: () => void;
+  private fontsVerified: boolean;
   private styleLoaded = false;
+  private destroying = false;
+  private contextLostRecorded = false;
 
   constructor(options: DriverInitOptions) {
     this.mapId = options.mapId ?? "main";
     this.theme = options.theme ?? "editorial-dark";
+    this.overlayContainer = options.overlayContainer ?? options.container;
     this.maplibregl = options.maplibregl;
     this.settleTimeoutMs = options.settleTimeoutMs ?? 30_000;
     this.requiredFontWeights = options.requiredFontWeights ?? [500, 600, 700];
+    this.fontsVerified = Boolean(options.skipFontVerification);
+
+    ensurePmtilesProtocol(options.maplibregl);
 
     // MapLibre initialization contract (§5.3): zero internal transitions, deterministic readback
     const map = new options.maplibregl.Map({
@@ -173,6 +204,23 @@ export class TerraStudioMapDriver {
       this.styleLoaded = true;
     });
 
+    // M2: Treat unexpected WebGL context loss (e.g. Chromium context limit with many insets)
+    // as fatal RESOURCE_LOAD_FAILED, while ignoring intentional loseContext() during map.remove()
+    this.onContextLost = () => {
+      if (this.destroying || this.contextLostRecorded) return;
+      this.contextLostRecorded = true;
+      this.resourceErrors.push({
+        mapId: this.mapId,
+        kind: "webgl",
+        message: `WebGL context lost on map "${this.mapId}" (possible WebGL context exhaustion).`,
+      });
+    };
+    map.on("webglcontextlost", this.onContextLost);
+    const canvas = typeof map.getCanvas === "function" ? map.getCanvas() : null;
+    if (canvas && typeof canvas.addEventListener === "function") {
+      canvas.addEventListener("webglcontextlost", this.onContextLost);
+    }
+
     // Attach MapLibre error listener immediately before style/tiles finish loading (§5.3)
     map.on("error", (ev: { error?: Error & { status?: number; url?: string } }) => {
       const err = ev?.error;
@@ -189,7 +237,20 @@ export class TerraStudioMapDriver {
     });
   }
 
+  private checkContextLost(): void {
+    if (this.destroying || this.contextLostRecorded) return;
+    const canvas = typeof this.map.getCanvas === "function" ? this.map.getCanvas() : null;
+    if (!canvas || typeof canvas.getContext !== "function") return;
+    const gl =
+      (canvas.getContext("webgl2") as WebGLRenderingContext | null) ??
+      (canvas.getContext("webgl") as WebGLRenderingContext | null);
+    if (gl && typeof gl.isContextLost === "function" && gl.isContextLost()) {
+      this.onContextLost();
+    }
+  }
+
   getResourceErrors(): ResourceErrorRecord[] {
+    this.checkContextLost();
     return [...this.resourceErrors];
   }
 
@@ -279,37 +340,14 @@ export class TerraStudioMapDriver {
     };
   }
 
-  async applyFrame(
-    state: FrameState,
+  private waitForSettle(
+    beforeRepaint: () => void,
     options?: {
       externalErrors?: () => ResourceErrorRecord[];
-      overrideCameraAfterJump?: Partial<CameraState>;
+      forceUnsettled?: boolean;
     },
-  ): Promise<{
-    appliedCamera: AppliedCameraPose;
-    settleMs: number;
-    callouts: CalloutDiagnostic[];
-  }> {
-    const startMs = performance.now();
-
-    const checkErrors = () => {
-      const ext = options?.externalErrors?.() ?? [];
-      const all = [...this.resourceErrors, ...ext];
-      if (all.length > 0) {
-        const first = all[0];
-        throw new CaptureDriverError(
-          "RESOURCE_LOAD_FAILED",
-          `Required resource failed on map "${first.mapId}" (${first.kind}): ${first.message}`,
-          all,
-        );
-      }
-    };
-
-    await this.ensureFontsLoaded();
-    checkErrors();
-
-    // Register idle listener BEFORE jumpTo / layer updates / triggerRepaint (§5.3)
-    await new Promise<void>((resolve, reject) => {
+  ): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
       let finished = false;
       let idleObserved = false;
 
@@ -322,6 +360,7 @@ export class TerraStudioMapDriver {
       };
 
       const failIfErrors = (): boolean => {
+        this.checkContextLost();
         const ext = options?.externalErrors?.() ?? [];
         const all = [...this.resourceErrors, ...ext];
         if (all.length > 0) {
@@ -340,7 +379,7 @@ export class TerraStudioMapDriver {
       };
 
       const tryComplete = () => {
-        if (finished) return;
+        if (finished || options?.forceUnsettled) return;
         if (failIfErrors()) return;
         const settled =
           idleObserved &&
@@ -384,6 +423,109 @@ export class TerraStudioMapDriver {
       this.map.on("idle", onIdle);
       this.map.on("error", onError);
 
+      beforeRepaint();
+      this.map.triggerRepaint();
+    });
+  }
+
+  /**
+   * Apply a static camera pose (used by inset MapLibre instances) with full independent
+   * settle, resource-error check, SETTLE_TIMEOUT enforcement, and pose verification.
+   */
+  async applyStaticPose(
+    camera: CameraState,
+    options?: {
+      externalErrors?: () => ResourceErrorRecord[];
+      overrideCameraAfterJump?: Partial<CameraState>;
+      forceUnsettled?: boolean;
+    },
+  ): Promise<{ appliedCamera: AppliedCameraPose; settleMs: number }> {
+    const startMs = performance.now();
+
+    const checkErrors = () => {
+      this.checkContextLost();
+      const ext = options?.externalErrors?.() ?? [];
+      const all = [...this.resourceErrors, ...ext];
+      if (all.length > 0) {
+        const first = all[0];
+        throw new CaptureDriverError(
+          "RESOURCE_LOAD_FAILED",
+          `Required resource failed on map "${first.mapId}" (${first.kind}): ${first.message}`,
+          all,
+        );
+      }
+    };
+
+    checkErrors();
+
+    await this.waitForSettle(() => {
+      this.map.jumpTo({
+        center: [camera.center[0], camera.center[1]],
+        zoom: camera.zoom,
+        bearing: camera.bearing,
+        pitch: camera.pitch,
+      });
+      if (options?.overrideCameraAfterJump) {
+        const ov = options.overrideCameraAfterJump;
+        this.map.jumpTo({
+          center: ov.center ?? [camera.center[0], camera.center[1]],
+          zoom: ov.zoom ?? camera.zoom,
+          bearing: ov.bearing ?? camera.bearing,
+          pitch: ov.pitch ?? camera.pitch,
+        });
+      }
+    }, options);
+
+    checkErrors();
+
+    const poseCheck = verifyAppliedCameraPose(this.map, camera);
+    if (!poseCheck.ok) {
+      throw new CaptureDriverError(
+        "CAMERA_POSE_MISMATCH",
+        `[map="${this.mapId}"] ${poseCheck.message ?? "Applied camera pose diverged from ClockCore."}`,
+        poseCheck,
+      );
+    }
+
+    const settleMs = Number((performance.now() - startMs).toFixed(2));
+    return { appliedCamera: poseCheck.applied, settleMs };
+  }
+
+  async applyFrame(
+    state: FrameState,
+    options?: {
+      externalErrors?: () => ResourceErrorRecord[];
+      overrideCameraAfterJump?: Partial<CameraState>;
+      forceUnsettled?: boolean;
+      zIndexByCalloutId?: Readonly<Record<string, number>>;
+      /** Skip double-rAF when capture-page flushes once after settling insets & attribution. */
+      skipRafFlush?: boolean;
+    },
+  ): Promise<{
+    appliedCamera: AppliedCameraPose;
+    settleMs: number;
+    callouts: CalloutDiagnostic[];
+  }> {
+    const startMs = performance.now();
+
+    const checkErrors = () => {
+      this.checkContextLost();
+      const ext = options?.externalErrors?.() ?? [];
+      const all = [...this.resourceErrors, ...ext];
+      if (all.length > 0) {
+        const first = all[0];
+        throw new CaptureDriverError(
+          "RESOURCE_LOAD_FAILED",
+          `Required resource failed on map "${first.mapId}" (${first.kind}): ${first.message}`,
+          all,
+        );
+      }
+    };
+
+    await this.ensureFontsLoaded();
+    checkErrors();
+
+    await this.waitForSettle(() => {
       // Apply pose via jumpTo ONLY (zero wall-clock camera transitions)
       this.map.jumpTo({
         center: [state.camera.center[0], state.camera.center[1]],
@@ -411,22 +553,22 @@ export class TerraStudioMapDriver {
           this.map.triggerRepaint();
         });
       }
-
-      this.map.triggerRepaint();
-    });
+    }, options);
 
     // Project and synchronously render HTML/SVG callout overlays against the settled camera (§6.7)
     const callouts = renderCallouts(
-      this.map.getContainer(),
+      this.overlayContainer,
       this.map,
       state.callouts,
       this.theme,
+      options?.zIndexByCalloutId,
     );
 
-    // Flush two animation frames so WebGL compositor & DOM overlay layout settle before screenshot
-    await new Promise<void>((r) =>
-      requestAnimationFrame(() => requestAnimationFrame(() => r())),
-    );
+    if (!options?.skipRafFlush) {
+      await new Promise<void>((r) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => r())),
+      );
+    }
 
     // Re-check resource errors even after idle fired (§5.3)
     checkErrors();
@@ -446,6 +588,12 @@ export class TerraStudioMapDriver {
   }
 
   destroy(): void {
+    this.destroying = true;
+    this.map.off("webglcontextlost", this.onContextLost);
+    const canvas = typeof this.map.getCanvas === "function" ? this.map.getCanvas() : null;
+    if (canvas && typeof canvas.removeEventListener === "function") {
+      canvas.removeEventListener("webglcontextlost", this.onContextLost);
+    }
     this.map.remove();
   }
 }

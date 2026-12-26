@@ -8,6 +8,7 @@ import {
   computeKeyframes,
   createClock,
   lngLatToMercator,
+  M2_SUPPORTED_LAYER_TYPES,
   precomputeTraceLines,
   resolveRegionRef,
   sliceTraceGeometry,
@@ -68,9 +69,9 @@ describe("@terrastudio/core — Milestone 2 aliases, traces, callouts, themes, 1
     expect(trace.geometry.totalLength).toBeGreaterThan(0);
   });
 
-  it("running fixtures/cyprus-full.scene.json through M2 validate emits ONLY LAYER_TYPE_UNSUPPORTED@layers[3]", () => {
+  it("running fixtures/cyprus-full.scene.json through M2 validate options emits ONLY LAYER_TYPE_UNSUPPORTED@layers[3]", () => {
     const raw = loadFixture("cyprus-full.scene.json");
-    const res = validateScene(raw);
+    const res = validateScene(raw, { supportedLayerTypes: M2_SUPPORTED_LAYER_TYPES });
     expect(res.ok).toBe(false);
     if (res.ok) return;
     expect(res.errors.map((e) => `${e.code}@${e.path}`)).toEqual([
@@ -93,7 +94,7 @@ describe("@terrastudio/core — Milestone 2 aliases, traces, callouts, themes, 1
         id: "dup-id",
       },
     ];
-    const res = validateScene(raw);
+    const res = validateScene(raw, { supportedLayerTypes: M2_SUPPORTED_LAYER_TYPES });
     expect(res.ok).toBe(false);
     if (res.ok) return;
     expect(res.errors.map((e) => `${e.code}@${e.path}`)).toEqual([
@@ -316,10 +317,10 @@ describe("@terrastudio/core — Milestone 2 aliases, traces, callouts, themes, 1
       expect(res.resolved.traceLayers[0].stroke.width).toBe(3.5);
     }
 
-    // tiles.basemap still rejected in Milestone 2 with BASEMAP_UNSUPPORTED
+    // tiles.basemap rejected under M2 options (allowExternalBasemap: false) with BASEMAP_UNSUPPORTED
     const withPm = loadFixture("cyprus-m2.scene.json");
     withPm.tiles = { basemap: "./extract.pmtiles" };
-    const rPm = validateScene(withPm);
+    const rPm = validateScene(withPm, { allowExternalBasemap: false });
     expect(rPm.ok).toBe(false);
     if (!rPm.ok) {
       expect(rPm.errors.map((e) => `${e.code}@${e.path}`)).toEqual([
@@ -550,10 +551,12 @@ describe("@terrastudio/core — Milestone 2 aliases, traces, callouts, themes, 1
     expect(lastEncoded.timeSeconds).toBeCloseTo(299 / 30, 12);
     expect(lastEncoded.frameAligned).toBe(true);
 
-    // Collision test: authored layer edge at 9.9665 collides with 299/30 (both format to 9.967)
-    // -> must keep frame-aligned 299/30 without throwing
+    // Collision test (M2 follow-up #1): authored layer edge at 9.9666 formats to 9.967 AND precedes 299/30
+    // (9.966666...); computeKeyframes must collide on @t9.967 and prefer frame-aligned 299/30 over 9.9666
+    expect((9.9666).toFixed(3)).toBe("9.967");
+    expect(9.9666).toBeLessThan(299 / 30);
     const colliding = loadFixture("cyprus-m2.scene.json");
-    colliding.layers[2].window.end = 9.9665;
+    colliding.layers[2].window.end = 9.9666;
     const rCol = validateScene(colliding);
     expect(rCol.ok).toBe(true);
     if (!rCol.ok) return;

@@ -15,6 +15,8 @@ export interface LoopbackServerOptions {
   width: number;
   height: number;
   background: "theme" | "transparent";
+  /** Optional local PMTiles archive path served with RFC 7233 HTTP Range (206) at /tiles/basemap.pmtiles. */
+  pmtilesPath?: string;
   faultInjector?: (pathname: string) => FaultResponse | null;
   onRequest?: (pathname: string) => void;
 }
@@ -97,6 +99,102 @@ function readCachedFile(filePath: string): Buffer | null {
   return buf;
 }
 
+/**
+ * Serve a local PMTiles file with RFC 7233 HTTP Range (206 Partial Content) support.
+ */
+function serveRangeFile(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  filePath: string,
+  cacheHeader: string,
+): void {
+  if (!fs.existsSync(filePath)) {
+    res.writeHead(404);
+    res.end("Not found");
+    return;
+  }
+  const stat = fs.statSync(filePath);
+  if (!stat.isFile()) {
+    res.writeHead(404);
+    res.end("Not found");
+    return;
+  }
+
+  const size = stat.size;
+  const etag = `"${size}-${Math.floor(stat.mtimeMs)}"`;
+  const rangeHeader = req.headers.range;
+  const isHead = req.method === "HEAD";
+
+  if (!rangeHeader) {
+    res.writeHead(200, {
+      "Content-Type": "application/octet-stream",
+      "Accept-Ranges": "bytes",
+      "Content-Length": String(size),
+      ETag: etag,
+      "Cache-Control": cacheHeader,
+    });
+    if (isHead) {
+      res.end();
+      return;
+    }
+    fs.createReadStream(filePath).pipe(res);
+    return;
+  }
+
+  const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+  if (!match || (match[1] === "" && match[2] === "")) {
+    res.writeHead(416, { "Content-Range": `bytes */${size}` });
+    res.end("Invalid Range");
+    return;
+  }
+
+  let start: number;
+  let end: number;
+  if (match[1] === "") {
+    const suffix = Number.parseInt(match[2], 10);
+    if (!Number.isFinite(suffix) || suffix <= 0) {
+      res.writeHead(416, { "Content-Range": `bytes */${size}` });
+      res.end("Invalid Range");
+      return;
+    }
+    start = Math.max(0, size - suffix);
+    end = size - 1;
+  } else {
+    start = Number.parseInt(match[1], 10);
+    end = match[2] === "" ? size - 1 : Math.min(size - 1, Number.parseInt(match[2], 10));
+  }
+
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= size || start > end) {
+    res.writeHead(416, { "Content-Range": `bytes */${size}` });
+    res.end("Range Not Satisfiable");
+    return;
+  }
+
+  const chunkLength = end - start + 1;
+  res.writeHead(206, {
+    "Content-Type": "application/octet-stream",
+    "Accept-Ranges": "bytes",
+    "Content-Range": `bytes ${start}-${end}/${size}`,
+    "Content-Length": String(chunkLength),
+    ETag: etag,
+    "Cache-Control": cacheHeader,
+  });
+
+  if (isHead) {
+    res.end();
+    return;
+  }
+
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const buf = Buffer.alloc(chunkLength);
+    fs.readSync(fd, buf, 0, chunkLength, start);
+    res.end(buf);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function renderCaptureHtml(opts: LoopbackServerOptions): string {
   const bgStyle = opts.background === "transparent" ? "transparent" : "#000000";
   return `<!doctype html>
@@ -115,16 +213,35 @@ function renderCaptureHtml(opts: LoopbackServerOptions): string {
       overflow: hidden;
       background: ${bgStyle};
     }
-    #map {
+    #stage {
       position: relative;
+      width: ${opts.width}px;
+      height: ${opts.height}px;
+      overflow: hidden;
+      background: ${bgStyle};
+    }
+    #map {
+      position: absolute;
+      inset: 0;
       width: ${opts.width}px;
       height: ${opts.height}px;
       background: ${bgStyle};
     }
+    #overlays {
+      position: absolute;
+      inset: 0;
+      width: ${opts.width}px;
+      height: ${opts.height}px;
+      overflow: hidden;
+      pointer-events: none;
+    }
   </style>
 </head>
 <body>
-  <div id="map"></div>
+  <div id="stage">
+    <div id="map"></div>
+    <div id="overlays"></div>
+  </div>
   <script src="/vendor/maplibre-gl.js"></script>
   <script type="module" src="/driver/capture-page.js"></script>
 </body>
@@ -180,6 +297,16 @@ export async function startLoopbackAssetServer(
         "Cache-Control": cacheHeader,
       });
       res.end(driverBundle);
+      return;
+    }
+
+    if (pathname === "/tiles/basemap.pmtiles") {
+      if (!options.pmtilesPath) {
+        res.writeHead(404);
+        res.end("No PMTiles archive configured");
+        return;
+      }
+      serveRangeFile(req, res, options.pmtilesPath, cacheHeader);
       return;
     }
 

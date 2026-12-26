@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { validateScene } from "@terrastudio/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseAtTimestamps, runCli, runSnapshot } from "../src/index.js";
+import { countMatchingPixels, decodePngFile } from "./png-helper.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../../..");
@@ -205,12 +206,15 @@ describe("@terrastudio/cli Milestone 2 CLI flag contracts & E2E verification", (
       delete light169.camera.keyframes[2].look.fit.padding;
       light169.layers[0].regions = ["Cyprus"];
       light169.layers[2].anchor.region = "Cyprus";
+      // Use distinct high-contrast colors on route (#00E5FF) & geojson (#FF2E93) traces
+      // so M2 follow-up #3 explicitly asserts their pixels are absent at t=3.0 and present at t=5.5
       light169.layers.push(
         {
           type: "trace",
           id: "tr-route",
           window: { start: 3.0, end: 10.0 },
           drawDuration: 2.0,
+          stroke: { color: "#00E5FF", width: 4 },
           source: {
             kind: "route",
             coordinates: [
@@ -224,6 +228,7 @@ describe("@terrastudio/cli Milestone 2 CLI flag contracts & E2E verification", (
           id: "tr-geojson",
           window: { start: 3.0, end: 10.0 },
           drawDuration: 2.0,
+          stroke: { color: "#FF2E93", width: 4 },
           source: { kind: "geojson", path: "./corridor.geojson" },
         },
       );
@@ -239,7 +244,7 @@ describe("@terrastudio/cli Milestone 2 CLI flag contracts & E2E verification", (
       const dirLightB = makeTempDir("ts-m2-light-b-");
       const mLightA = await runSnapshot({
         resolved: valLight.resolved,
-        timestamps: parseAtTimestamps("5.5", 10, valLight.resolved.id),
+        timestamps: parseAtTimestamps("3.0,5.5", 10, valLight.resolved.id),
         outDir: dirLightA,
         glPolicy: "swiftshader",
       });
@@ -249,13 +254,23 @@ describe("@terrastudio/cli Milestone 2 CLI flag contracts & E2E verification", (
         outDir: dirLightB,
         glPolicy: "swiftshader",
       });
-      expect(readPngDimensions(mLightA.snapshots[0].path)).toEqual({ width: 1920, height: 1080 });
-      expect(mLightA.snapshots[0].sha256).toBe(mLightB.snapshots[0].sha256);
-      expect(mLightA.snapshots[0].callouts).toHaveLength(1);
-      const cLight = mLightA.snapshots[0].callouts[0];
+      const snap30 = mLightA.snapshots[0];
+      const snap55 = mLightA.snapshots[1];
+      expect(readPngDimensions(snap55.path)).toEqual({ width: 1920, height: 1080 });
+      expect(snap55.sha256).toBe(mLightB.snapshots[0].sha256);
+      expect(snap55.callouts).toHaveLength(1);
+      const cLight = snap55.callouts[0];
       expect(Math.hypot(cLight.center.x - cLight.projected.x, cLight.center.y - cLight.projected.y)).toBeLessThanOrEqual(
         1.0,
       );
+
+      // M2 follow-up #3: explicit trace-colored pixel paint assertions for route and GeoJSON traces
+      const png30 = decodePngFile(snap30.path);
+      const png55 = decodePngFile(snap55.path);
+      expect(countMatchingPixels(png30, [0x00, 0xe5, 0xff], 8)).toBe(0);
+      expect(countMatchingPixels(png30, [0xff, 0x2e, 0x93], 8)).toBe(0);
+      expect(countMatchingPixels(png55, [0x00, 0xe5, 0xff], 8)).toBeGreaterThan(200);
+      expect(countMatchingPixels(png55, [0xff, 0x2e, 0x93], 8)).toBeGreaterThan(200);
 
       // 2. caspian-night (9:16) deterministic capture
       const caspian = structuredClone(base);
