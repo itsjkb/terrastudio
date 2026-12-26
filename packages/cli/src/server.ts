@@ -39,7 +39,10 @@ const MIME_TYPES: Record<string, string> = {
   ".txt": "text/plain; charset=utf-8",
 };
 
+export { MIME_TYPES };
+
 let cachedDriverBundle: string | null = null;
+let cachedPreviewBundle: string | null = null;
 const cachedStaticFiles = new Map<string, Buffer>();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -86,11 +89,44 @@ async function getDriverCaptureBundle(): Promise<string> {
   return cachedDriverBundle;
 }
 
-function getMapLibreDistDir(): string {
+export async function getDriverPreviewBundle(): Promise<string> {
+  if (cachedPreviewBundle) return cachedPreviewBundle;
+
+  const driverPkgDir = findUp(__dirname, path.join("node_modules", "@terrastudio", "driver"));
+  const jsEntry = path.join(driverPkgDir, "dist", "preview-page.js");
+  if (!fs.existsSync(jsEntry)) {
+    throw new Error(
+      `Missing built @terrastudio/driver preview bundle at "${jsEntry}". Run \`npm run build\` first.`,
+    );
+  }
+
+  const result = await esbuild({
+    entryPoints: [jsEntry],
+    bundle: true,
+    write: false,
+    format: "iife",
+    platform: "browser",
+    target: "es2022",
+    external: ["maplibre-gl"],
+  });
+
+  if (!result.outputFiles || result.outputFiles.length === 0) {
+    throw new Error("Failed to bundle @terrastudio/driver preview page");
+  }
+  cachedPreviewBundle = result.outputFiles[0].text;
+  return cachedPreviewBundle;
+}
+
+export function getPreviewUiCssPath(): string {
+  const driverPkgDir = findUp(__dirname, path.join("node_modules", "@terrastudio", "driver"));
+  return path.join(driverPkgDir, "src", "preview-ui.css");
+}
+
+export function getMapLibreDistDir(): string {
   return findUp(__dirname, path.join("node_modules", "maplibre-gl", "dist"));
 }
 
-function readCachedFile(filePath: string): Buffer | null {
+export function readCachedFile(filePath: string): Buffer | null {
   const cached = cachedStaticFiles.get(filePath);
   if (cached) return cached;
   if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return null;
@@ -102,7 +138,7 @@ function readCachedFile(filePath: string): Buffer | null {
 /**
  * Serve a local PMTiles file with RFC 7233 HTTP Range (206 Partial Content) support.
  */
-function serveRangeFile(
+export function serveRangeFile(
   req: http.IncomingMessage,
   res: http.ServerResponse,
   filePath: string,

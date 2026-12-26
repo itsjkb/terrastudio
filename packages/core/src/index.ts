@@ -1,5 +1,5 @@
-export { formatPath, TerraStudioError } from "./errors.js";
-export type { ErrorCode, ValidationIssue } from "./errors.js";
+export { ERROR_CATALOG, ERROR_CODES, formatPath, TerraStudioError } from "./errors.js";
+export type { ErrorCatalogEntry, ErrorCode, ValidationIssue } from "./errors.js";
 
 export {
   angularDiff,
@@ -55,6 +55,45 @@ export type {
   SceneLayerType,
   SceneV0Type,
 } from "./schema.js";
+
+export { getSceneJsonSchema, SCENE_JSON_SCHEMA_ID } from "./json-schema.js";
+
+export {
+  CacheWarmSuccessSchema,
+  CliErrorEnvelopeSchema,
+  PreviewInfoSchema,
+  RenderEnvSchema,
+  RenderSuccessSchema,
+  SnapshotSuccessSchema,
+  ValidateFailureSchema,
+  ValidateSuccessSchema,
+  ValidationIssueSchema,
+} from "./envelopes.js";
+export type {
+  CacheWarmSuccess,
+  CliErrorEnvelope,
+  PreviewInfo,
+  RenderCodecName,
+  RenderEnv,
+  RenderSuccess,
+  SnapshotAttributionDiagnostic,
+  SnapshotCalloutDiagnostic,
+  SnapshotEntryEnvelope,
+  SnapshotInsetDiagnostic,
+  SnapshotSuccess,
+  ValidateFailure,
+  ValidateSuccess,
+} from "./envelopes.js";
+
+export { createSeekableCoreHost } from "./adapter.js";
+export type {
+  AdapterBootstrapPayload,
+  AdapterFramePayload,
+  AdapterSettleResult,
+  PreviewBootstrapPayload,
+  SeekableCoreHost,
+  SeekableSceneHost,
+} from "./adapter.js";
 
 export { buildRegionLookup, resolveRegionRef } from "./resolver.js";
 export type { RegionLookup, ResolveRegionResult } from "./resolver.js";
@@ -133,6 +172,7 @@ export {
   computeSceneViewportSamples,
   computeTileCover,
   createClock,
+  createClockCore,
   evaluateCamera,
 } from "./clock.js";
 export type {

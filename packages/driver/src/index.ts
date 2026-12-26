@@ -56,3 +56,6 @@ export type {
   CapturePageBridge,
   RenderFrameOptions,
 } from "./capture-page.js";
+export { createSeekableAdapter, createSeekableDriver } from "./adapter.js";
+export type { SeekableAdapterOptions, SeekableDriverHost } from "./adapter.js";
+export type { PreviewSceneConfig } from "./preview-ui.js";

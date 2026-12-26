@@ -820,6 +820,16 @@ export function validateScene(
                 pose,
                 mercator: lngLatToMercator(pose.center),
               });
+              if (pose.pitch > 0 && computeViewportBbox(pose, dims.width, dims.height).exceedsWorldBounds) {
+                warnings.push(
+                  makeIssue(
+                    "CAMERA_HORIZON_EXCEEDS_WORLD",
+                    `Tilted camera (pitch ${pose.pitch}°, zoom ${pose.zoom.toFixed(2)}) projects beyond Web Mercator world bounds (|lat| > 85.051129°), which may expose a blank strip at the top edge.`,
+                    [...kfPath, "look"],
+                    "Increase zoom or reduce pitch so the projected frustum stays within Web Mercator bounds.",
+                  ),
+                );
+              }
             }
           } else {
             // Resolve fit regions (Rule 6: region failure suppresses FIT_* on this fit)
@@ -859,6 +869,19 @@ export function validateScene(
                   pose: fitRes.pose,
                   mercator: lngLatToMercator(fitRes.pose.center),
                 });
+                if (
+                  fitRes.pose.pitch > 0 &&
+                  computeViewportBbox(fitRes.pose, dims.width, dims.height).exceedsWorldBounds
+                ) {
+                  warnings.push(
+                    makeIssue(
+                      "CAMERA_HORIZON_EXCEEDS_WORLD",
+                      `Tilted camera (pitch ${fitRes.pose.pitch}°, zoom ${fitRes.pose.zoom.toFixed(2)}) projects beyond Web Mercator world bounds (|lat| > 85.051129°), which may expose a blank strip at the top edge.`,
+                      [...kfPath, "look"],
+                      "Increase zoom or reduce pitch so the projected frustum stays within Web Mercator bounds.",
+                    ),
+                  );
+                }
               }
             }
           }
@@ -888,6 +911,32 @@ export function validateScene(
     }
   }
   cameraHasError = errors.length > errCountBeforeCamera;
+
+  // N2: Also check intermediate frames when any camera keyframe has pitch > 0 and no keyframe already warned
+  if (
+    !cameraHasError &&
+    frameCountValid &&
+    dims &&
+    resolvedKeyframes.length > 1 &&
+    resolvedKeyframes.some((k) => k.pose.pitch > 0) &&
+    !warnings.some((w) => w.code === "CAMERA_HORIZON_EXCEEDS_WORLD")
+  ) {
+    for (let i = 0; i < frameCount; i++) {
+      const t = i / canvasValid!.fps;
+      const cam = evaluateCamera(resolvedKeyframes, t, dims.height);
+      if (cam.pitch > 0 && computeViewportBbox(cam, dims.width, dims.height).exceedsWorldBounds) {
+        warnings.push(
+          makeIssue(
+            "CAMERA_HORIZON_EXCEEDS_WORLD",
+            `Interpolated tilted camera at t=${t.toFixed(3)}s (pitch ${cam.pitch.toFixed(1)}°, zoom ${cam.zoom.toFixed(2)}) projects beyond Web Mercator world bounds (|lat| > 85.051129°).`,
+            ["camera"],
+            "Increase zoom or reduce pitch so the projected frustum stays within Web Mercator bounds.",
+          ),
+        );
+        break;
+      }
+    }
+  }
 
   // 4. Layers validation & resolution in array order (Rules 4, 5, 6, 7)
   const themeRegionDefaults = THEME_REGION_DEFAULTS[parsedTheme];
@@ -1373,6 +1422,19 @@ export function validateScene(
         }
 
         if (layerParsed && layerParsed.type === "inset" && insetRect && insetPose) {
+          if (
+            insetPose.pitch > 0 &&
+            computeViewportBbox(insetPose, insetRect.widthPx, insetRect.heightPx).exceedsWorldBounds
+          ) {
+            warnings.push(
+              makeIssue(
+                "CAMERA_HORIZON_EXCEEDS_WORLD",
+                `Tilted inset camera (pitch ${insetPose.pitch}°, zoom ${insetPose.zoom.toFixed(2)}) projects beyond Web Mercator world bounds (|lat| > 85.051129°).`,
+                [...layerPath, "look"],
+                "Increase inset zoom or reduce pitch so the projected frustum stays within Web Mercator bounds.",
+              ),
+            );
+          }
           const resolvedLayer: ResolvedInsetLayer = {
             type: "inset",
             id: layerParsed.id,

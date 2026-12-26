@@ -25,6 +25,8 @@ export interface ViewportBbox {
   minLat: number;
   maxLat: number;
   spansWorld: boolean;
+  /** True when the projected frustum crosses above the horizon or beyond Web Mercator |lat| > 85.051129° (wy < 0 or wy > 1). */
+  exceedsWorldBounds: boolean;
 }
 
 export interface ViewportSample {
@@ -224,10 +226,15 @@ export function computeViewportBbox(
   let maxWx = -Infinity;
   let minWy = Infinity;
   let maxWy = -Infinity;
+  let crossesHorizon = false;
 
   for (const [sx, sy] of screenCorners) {
     // Intersect camera ray through screen offset (sx, sy) with ground plane z = 0
-    const denom = Math.max(1e-6, cameraDist * cosP + sy * sinP);
+    const rawDenom = cameraDist * cosP + sy * sinP;
+    if (rawDenom <= 1e-6) {
+      crossesHorizon = true;
+    }
+    const denom = Math.max(1e-6, rawDenom);
     const gx = (cameraDist * cosP * sx) / denom;
     const gy = (cameraDist * sy) / denom;
 
@@ -239,6 +246,7 @@ export function computeViewportBbox(
     if (wy > maxWy) maxWy = wy;
   }
 
+  const exceedsWorldBounds = crossesHorizon || minWy < -1e-9 || maxWy > 1 + 1e-9;
   const clampedMinWy = Math.max(0, Math.min(1, minWy));
   const clampedMaxWy = Math.max(0, Math.min(1, maxWy));
   // Mercator y grows southward, so minWy -> maxLat and maxWy -> minLat
@@ -253,6 +261,7 @@ export function computeViewportBbox(
       minLat,
       maxLat,
       spansWorld: true,
+      exceedsWorldBounds,
     };
   }
 
@@ -270,6 +279,7 @@ export function computeViewportBbox(
       minLat,
       maxLat,
       spansWorld: false,
+      exceedsWorldBounds,
     };
   }
   if (rawMaxLon > 180) {
@@ -283,6 +293,7 @@ export function computeViewportBbox(
       minLat,
       maxLat,
       spansWorld: false,
+      exceedsWorldBounds,
     };
   }
 
@@ -293,6 +304,7 @@ export function computeViewportBbox(
     minLat,
     maxLat,
     spansWorld: false,
+    exceedsWorldBounds,
   };
 }
 

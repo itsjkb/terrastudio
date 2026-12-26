@@ -75,6 +75,9 @@ export interface CapturePageBridge {
       }
   >;
   getResourceErrors(): ResourceErrorRecord[];
+  /** Native viewport pixels, relative to the main map or the named inset. */
+  unproject(point: [number, number], insetId?: string): [number, number] | null;
+  project(lngLat: [number, number], insetId?: string): [number, number] | null;
   destroy(): void;
 }
 
@@ -322,6 +325,18 @@ const bridge: CapturePageBridge = {
       out.push(...entry.driver.getResourceErrors());
     }
     return out;
+  },
+
+  unproject(point, insetId) {
+    const driver = insetId === undefined ? activeDriver : activeInsets.get(insetId)?.driver;
+    const position = driver?.map.unproject(point);
+    return position ? [position.lng, position.lat] : null;
+  },
+
+  project(lngLat, insetId) {
+    const driver = insetId === undefined ? activeDriver : activeInsets.get(insetId)?.driver;
+    const point = driver?.map.project(lngLat);
+    return point ? [point.x, point.y] : null;
   },
 
   destroy() {
