@@ -13,6 +13,7 @@ import {
   resolveGlPolicy,
   runSnapshot,
 } from "./capture.js";
+import { parsePreviewPort, startPreviewServer } from "./preview.js";
 import { runRender } from "./render.js";
 
 export interface CliIo {
@@ -39,6 +40,7 @@ interface ParsedArgs {
   codec?: string;
   ffmpeg?: string;
   settleTimeout?: string;
+  port?: string;
 }
 
 const VALUE_FLAGS = new Set([
@@ -50,6 +52,7 @@ const VALUE_FLAGS = new Set([
   "--codec",
   "--ffmpeg",
   "--settle-timeout",
+  "--port",
 ]);
 
 function parseArgv(argv: string[]): ParsedArgs {
@@ -88,6 +91,7 @@ function parseArgv(argv: string[]): ParsedArgs {
       else if (arg === "--codec") result.codec = next;
       else if (arg === "--ffmpeg") result.ffmpeg = next;
       else if (arg === "--settle-timeout") result.settleTimeout = next;
+      else if (arg === "--port") result.port = next;
       i += 2;
     } else if (arg.startsWith("-")) {
       throw new TerraStudioError("USAGE_INVALID", `Unknown flag "${arg}".`, { exitCode: 2 });
@@ -167,13 +171,14 @@ export async function runCli(argv: string[], io: CliIo = defaultIo): Promise<num
     (command !== "validate" &&
       command !== "snapshot" &&
       command !== "render" &&
-      command !== "cache")
+      command !== "cache" &&
+      command !== "preview")
   ) {
     const err = new TerraStudioError(
       "USAGE_INVALID",
       command
-        ? `Unknown command "${command}". Supported commands: validate, snapshot, render, cache warm.`
-        : "Missing command. Usage: terrastudio <validate|snapshot|render|cache warm> <scene.scene.json> [flags]",
+        ? `Unknown command "${command}". Supported commands: validate, snapshot, render, cache warm, preview.`
+        : "Missing command. Usage: terrastudio <validate|snapshot|render|cache warm|preview> <scene.scene.json> [flags]",
       { exitCode: 2 },
     );
     return emitFailure([err.toIssue()], parsed.json, io, 2);
@@ -182,6 +187,12 @@ export async function runCli(argv: string[], io: CliIo = defaultIo): Promise<num
   try {
     const glPolicy = resolveGlPolicy(parsed.gl);
     const settleTimeoutMs = parseSettleTimeoutMs(parsed.settleTimeout);
+
+    if (command !== "preview" && parsed.port !== undefined) {
+      throw new TerraStudioError("USAGE_INVALID", "Flag --port is only valid with preview.", {
+        exitCode: 2,
+      });
+    }
 
     // Handle `terrastudio cache warm`
     if (command === "cache") {
@@ -291,9 +302,56 @@ export async function runCli(argv: string[], io: CliIo = defaultIo): Promise<num
       }
     }
 
+    if (command === "preview") {
+      if (
+        parsed.gl !== undefined ||
+        parsed.at !== undefined ||
+        parsed.keyframes ||
+        parsed.out !== undefined ||
+        parsed.framesDir !== undefined ||
+        parsed.codec !== undefined ||
+        parsed.ffmpeg !== undefined
+      ) {
+        throw new TerraStudioError(
+          "USAGE_INVALID",
+          "Capture/render flags (--gl, --at, --keyframes, --out, --frames-dir, --codec, --ffmpeg) are not valid with preview.",
+          { exitCode: 2 },
+        );
+      }
+    }
+
+    const previewPort = command === "preview" ? parsePreviewPort(parsed.port) : 0;
+
     const validation = loadAndValidateSceneFile(scenePath);
     if (!validation.ok) {
       return emitFailure(validation.errors, parsed.json, io, 1);
+    }
+
+    if (command === "preview") {
+      const handle = await startPreviewServer({
+        resolved: validation.resolved,
+        port: previewPort,
+        settleTimeoutMs,
+      });
+
+      if (parsed.json) {
+        io.stdout(JSON.stringify(handle.info));
+      } else if (!parsed.quiet) {
+        io.stderr(
+          `Previewing "${handle.info.id}" (${handle.info.preset}, ${handle.info.frameCount} frames @ ${handle.info.fps} fps) at ${handle.url} — press Ctrl+C to stop`,
+        );
+      }
+
+      await new Promise<void>((resolve) => {
+        const shutdown = () => {
+          process.off("SIGINT", shutdown);
+          process.off("SIGTERM", shutdown);
+          void handle.close().finally(() => resolve());
+        };
+        process.on("SIGINT", shutdown);
+        process.on("SIGTERM", shutdown);
+      });
+      return 0;
     }
 
     if (command === "validate") {

@@ -15,6 +15,7 @@ import {
   buildInsetStyle,
   buildStyle,
   type CalloutDiagnostic,
+  type CaptureInitConfig,
   type CapturePageBridge,
   type InsetDiagnostic,
   type PmtilesBasemapOptions,
@@ -22,7 +23,7 @@ import {
 } from "@terrastudio/driver";
 import type { MultiPolygon, Polygon } from "geojson";
 import type { StyleSpecification } from "maplibre-gl";
-import { chromium } from "playwright";
+import { type Browser, chromium, type Page } from "playwright";
 import { type FaultResponse, startLoopbackAssetServer } from "./server.js";
 
 export { formatSnapshotSeconds };
@@ -282,18 +283,24 @@ export interface CaptureSession {
   close(): Promise<void>;
 }
 
-/**
- * Shared headless Chromium + MapLibre 5.24.2 capture session used by both `snapshot` and `render`.
- */
-export async function createCaptureSession(
-  options: CaptureSessionOptions,
-): Promise<CaptureSession> {
-  const { resolved, glPolicy } = options;
-  const clock = createClock(resolved);
-  const settleTimeoutMs = options.settleTimeoutMs ?? 30_000;
-  const reuseStaticInstances = Boolean(options.reuseStaticInstances);
+export interface SceneCaptureStyles {
+  readonly baseStyle: StyleSpecification;
+  readonly insetStyles: Record<string, StyleSpecification>;
+  readonly initConfig: CaptureInitConfig;
+  styleForFrame(frame: FrameState): StyleSpecification;
+}
 
-  // Pre-collect geometries referenced by regionHighlight AND inset layers
+/**
+ * Build the exact MapLibre main & inset styles shared identically by CLI capture
+ * (`snapshot` / `render`) and local `terrastudio preview`.
+ */
+export function buildSceneCaptureStyles(
+  resolved: ResolvedScene,
+  origin: string,
+  settleTimeoutMs = 30_000,
+): SceneCaptureStyles {
+  const clock = createClock(resolved);
+
   const geometryByCode: Record<string, Polygon | MultiPolygon> = {};
   const collectCode = (code: string) => {
     if (!geometryByCode[code]) {
@@ -314,18 +321,10 @@ export async function createCaptureSession(
     for (const code of inset.regions) collectCode(code);
   }
 
-  const server = await startLoopbackAssetServer({
-    width: resolved.canvas.width,
-    height: resolved.canvas.height,
-    background: resolved.canvas.background,
-    pmtilesPath: resolved.basemap.kind === "pmtiles" ? resolved.basemap.resolvedPath : undefined,
-    faultInjector: options.faultInjector,
-  });
-
   const pmtilesBasemap: PmtilesBasemapOptions | undefined =
     resolved.basemap.kind === "pmtiles"
       ? {
-          url: `pmtiles://${server.origin}/tiles/basemap.pmtiles`,
+          url: `pmtiles://${origin}/tiles/basemap.pmtiles`,
           minZoom: resolved.basemap.pmtilesHeader?.minZoom,
           maxZoom: resolved.basemap.pmtilesHeader?.maxZoom,
         }
@@ -335,10 +334,10 @@ export async function createCaptureSession(
   const baseStyle = buildStyle({
     theme: resolved.theme,
     background: resolved.canvas.background,
-    glyphs: `${server.origin}/assets/glyphs/{fontstack}/{range}.pbf`,
-    land: `${server.origin}/assets/basemap/land.geojson`,
-    boundaries: `${server.origin}/assets/basemap/boundaries.geojson`,
-    labels: `${server.origin}/assets/basemap/labels.geojson`,
+    glyphs: `${origin}/assets/glyphs/{fontstack}/{range}.pbf`,
+    land: `${origin}/assets/basemap/land.geojson`,
+    boundaries: `${origin}/assets/basemap/boundaries.geojson`,
+    labels: `${origin}/assets/basemap/labels.geojson`,
     pmtilesBasemap,
     regionLayers: resolved.regionLayers,
     traceLayers: resolved.traceLayers,
@@ -350,22 +349,21 @@ export async function createCaptureSession(
     geometryByCode,
   });
 
-  // Prebuild static inset styles once per scene
   const insetStyles: Record<string, StyleSpecification> = {};
   for (const insetState of initialFrame.insets) {
     insetStyles[insetState.id] = buildInsetStyle({
       theme: resolved.theme,
       background: resolved.canvas.background,
-      glyphs: `${server.origin}/assets/glyphs/{fontstack}/{range}.pbf`,
-      land: `${server.origin}/assets/basemap/land.geojson`,
-      boundaries: `${server.origin}/assets/basemap/boundaries.geojson`,
+      glyphs: `${origin}/assets/glyphs/{fontstack}/{range}.pbf`,
+      land: `${origin}/assets/basemap/land.geojson`,
+      boundaries: `${origin}/assets/basemap/boundaries.geojson`,
       pmtilesBasemap,
       inset: insetState,
       geometryByCode,
     });
   }
 
-  function styleForFrame(frame: FrameState) {
+  function styleForFrame(frame: FrameState): StyleSpecification {
     const paintByLayerId = new Map<string, Record<string, unknown>>();
     for (const r of frame.regions) {
       const prefix = `region:${r.id}`;
@@ -393,107 +391,227 @@ export async function createCaptureSession(
         const patch = paintByLayerId.get(layer.id);
         if (!patch) return layer;
         return { ...layer, paint: { ...(layer.paint ?? {}), ...patch } };
-      }),
+      }) as StyleSpecification["layers"],
     };
   }
 
-  const browser = await chromium.launch({
-    headless: true,
-    args: getChromiumArgs(glPolicy),
+  const initConfig: CaptureInitConfig = {
+    theme: resolved.theme,
+    preset: resolved.canvas.preset,
+    attributionRequired: resolved.basemap.attributionRequired,
+    style: styleForFrame(initialFrame),
+    insetStyles,
+    initialCamera: initialFrame.camera,
+    width: resolved.canvas.width,
+    height: resolved.canvas.height,
+    settleTimeoutMs,
+  };
+
+  return { baseStyle, insetStyles, initConfig, styleForFrame };
+}
+
+/**
+ * Shared headless Chromium + MapLibre 5.24.2 capture session used by both `snapshot` and `render`.
+ */
+export async function createCaptureSession(
+  options: CaptureSessionOptions,
+): Promise<CaptureSession> {
+  const { resolved, glPolicy } = options;
+  const clock = createClock(resolved);
+  const settleTimeoutMs = options.settleTimeoutMs ?? 30_000;
+  const reuseStaticInstances = Boolean(options.reuseStaticInstances);
+
+  const server = await startLoopbackAssetServer({
+    width: resolved.canvas.width,
+    height: resolved.canvas.height,
+    background: resolved.canvas.background,
+    pmtilesPath: resolved.basemap.kind === "pmtiles" ? resolved.basemap.resolvedPath : undefined,
+    faultInjector: options.faultInjector,
   });
 
-  const networkErrors: ResourceErrorRecord[] = [];
+  const initialFrame = clock.seek(0);
+  const { insetStyles, styleForFrame } = buildSceneCaptureStyles(
+    resolved,
+    server.origin,
+    settleTimeoutMs,
+  );
+
+  let browser: Browser | null = null;
   let closed = false;
   const close = async () => {
     if (closed) return;
     closed = true;
-    await browser.close().catch(() => {});
+    if (browser) {
+      await browser.close().catch(() => {});
+      browser = null;
+    }
     await server.close().catch(() => {});
   };
 
+  async function launchConfiguredPage(effectivePolicy: GlPolicy): Promise<{
+    launchedBrowser: Browser;
+    page: Page;
+    networkErrors: ResourceErrorRecord[];
+    initRes: Awaited<ReturnType<CapturePageBridge["init"]>>;
+  }> {
+    const launchedBrowser = await chromium.launch({
+      headless: true,
+      args: getChromiumArgs(effectivePolicy),
+    });
+    const networkErrors: ResourceErrorRecord[] = [];
+    try {
+      const context = await launchedBrowser.newContext({
+        viewport: { width: resolved.canvas.width, height: resolved.canvas.height },
+        deviceScaleFactor: 1,
+      });
+      const page = await context.newPage();
+
+      // Enforce invariant #5: block and fail ANY request to a non-local origin
+      await page.route("**/*", async (route) => {
+        const reqUrl = route.request().url();
+        let parsedUrl: URL;
+        try {
+          parsedUrl = new URL(reqUrl);
+        } catch {
+          await route.abort("blockedbyclient");
+          networkErrors.push({
+            mapId: "main",
+            kind: "network",
+            url: reqUrl,
+            message: `Blocked malformed request URL: ${reqUrl}`,
+          });
+          return;
+        }
+
+        const isAllowed =
+          parsedUrl.origin === server.origin ||
+          parsedUrl.protocol === "blob:" ||
+          parsedUrl.protocol === "data:";
+        if (!isAllowed) {
+          networkErrors.push({
+            mapId: "main",
+            kind: "network",
+            url: reqUrl,
+            message: `Disallowed external network request blocked: ${reqUrl}`,
+          });
+          await route.abort("blockedbyclient");
+          return;
+        }
+
+        await route.continue();
+      });
+
+      page.on("response", (res) => {
+        const status = res.status();
+        if (status >= 400) {
+          networkErrors.push({
+            mapId: "main",
+            kind: "network",
+            url: res.url(),
+            status,
+            message: `HTTP ${status} loading required local asset ${res.url()}`,
+          });
+        }
+      });
+
+      page.on("requestfailed", (req) => {
+        const url = req.url();
+        const errorText = req.failure()?.errorText ?? "requestfailed";
+        // §5.3 M7: page-initiated AbortController cancellations (ERR_ABORTED) on superseded tiles
+        // are non-fatal unless MapLibre emits an error or it's an external origin block.
+        if (errorText.includes("ERR_ABORTED")) {
+          return;
+        }
+        networkErrors.push({
+          mapId: "main",
+          kind: "network",
+          url,
+          message: `Request failed (${errorText}) for ${url}`,
+        });
+      });
+
+      page.on("pageerror", (err) => {
+        networkErrors.push({
+          mapId: "main",
+          kind: "webgl",
+          message: `Capture page runtime error: ${err.message}`,
+        });
+      });
+
+      await page.goto(`${server.origin}/index.html`, { waitUntil: "domcontentloaded" });
+      await page.waitForFunction(() =>
+        Boolean((window as unknown as { __TERRASTUDIO__?: unknown }).__TERRASTUDIO__),
+      );
+
+      const initPayload = {
+        theme: resolved.theme,
+        preset: resolved.canvas.preset,
+        attributionRequired: resolved.basemap.attributionRequired,
+        style: styleForFrame(initialFrame) as unknown,
+        insetStyles: insetStyles as unknown,
+        initialCamera: initialFrame.camera,
+        width: resolved.canvas.width,
+        height: resolved.canvas.height,
+        settleTimeoutMs,
+        preserveInsets: false,
+      };
+
+      const initRes = await page.evaluate(
+        async (cfg: typeof initPayload) => {
+          const bridge = (window as unknown as { __TERRASTUDIO__: CapturePageBridge })
+            .__TERRASTUDIO__;
+          return bridge.init(cfg as Parameters<CapturePageBridge["init"]>[0]);
+        },
+        initPayload,
+      );
+
+      return { launchedBrowser, page, networkErrors, initRes };
+    } catch (err) {
+      await launchedBrowser.close().catch(() => {});
+      throw err;
+    }
+  }
+
   try {
-    const context = await browser.newContext({
-      viewport: { width: resolved.canvas.width, height: resolved.canvas.height },
-      deviceScaleFactor: 1,
-    });
-    const page = await context.newPage();
+    let active = await launchConfiguredPage(glPolicy);
+    browser = active.launchedBrowser;
 
-    // Enforce invariant #5: block and fail ANY request to a non-local origin
-    await page.route("**/*", async (route) => {
-      const reqUrl = route.request().url();
-      let parsedUrl: URL;
-      try {
-        parsedUrl = new URL(reqUrl);
-      } catch {
-        await route.abort("blockedbyclient");
-        networkErrors.push({
-          mapId: "main",
-          kind: "network",
-          url: reqUrl,
-          message: `Blocked malformed request URL: ${reqUrl}`,
-        });
-        return;
+    if (!active.initRes.ok) {
+      throw new TerraStudioError(active.initRes.code, active.initRes.message);
+    }
+
+    // N1: If --gl auto fell back to software SwiftShader WebGL, relaunch with the exact
+    // --gl swiftshader Chromium compositing arguments so identical renderEnv guarantees
+    // byte-identical PNG SHA-256 across --gl auto and --gl swiftshader (while keeping
+    // real hardware GPU when available per §11.1).
+    let isSwiftShader = /swiftshader|llvmpipe|software/i.test(active.initRes.renderer);
+    if (glPolicy === "auto" && isSwiftShader) {
+      await active.launchedBrowser.close().catch(() => {});
+      browser = null;
+      active = await launchConfiguredPage("swiftshader");
+      browser = active.launchedBrowser;
+      if (!active.initRes.ok) {
+        throw new TerraStudioError(active.initRes.code, active.initRes.message);
       }
+      isSwiftShader = /swiftshader|llvmpipe|software/i.test(active.initRes.renderer);
+    }
 
-      const isAllowed =
-        parsedUrl.origin === server.origin ||
-        parsedUrl.protocol === "blob:" ||
-        parsedUrl.protocol === "data:";
-      if (!isAllowed) {
-        networkErrors.push({
-          mapId: "main",
-          kind: "network",
-          url: reqUrl,
-          message: `Disallowed external network request blocked: ${reqUrl}`,
-        });
-        await route.abort("blockedbyclient");
-        return;
-      }
+    const page = active.page;
+    const networkErrors = active.networkErrors;
+    const renderEnv: RenderEnv = {
+      backend: isSwiftShader ? "swiftshader" : "gpu",
+      renderer: active.initRes.renderer,
+      chromiumVersion: active.launchedBrowser.version(),
+      maplibreVersion: active.initRes.maplibreVersion,
+    };
 
-      await route.continue();
-    });
-
-    page.on("response", (res) => {
-      const status = res.status();
-      if (status >= 400) {
-        networkErrors.push({
-          mapId: "main",
-          kind: "network",
-          url: res.url(),
-          status,
-          message: `HTTP ${status} loading required local asset ${res.url()}`,
-        });
-      }
-    });
-
-    page.on("requestfailed", (req) => {
-      const url = req.url();
-      const errorText = req.failure()?.errorText ?? "requestfailed";
-      // §5.3 M7: page-initiated AbortController cancellations (ERR_ABORTED) on superseded tiles
-      // are non-fatal unless MapLibre emits an error or it's an external origin block.
-      if (errorText.includes("ERR_ABORTED")) {
-        return;
-      }
-      networkErrors.push({
-        mapId: "main",
-        kind: "network",
-        url,
-        message: `Request failed (${errorText}) for ${url}`,
-      });
-    });
-
-    page.on("pageerror", (err) => {
-      networkErrors.push({
-        mapId: "main",
-        kind: "webgl",
-        message: `Capture page runtime error: ${err.message}`,
-      });
-    });
-
-    await page.goto(`${server.origin}/index.html`, { waitUntil: "domcontentloaded" });
-    await page.waitForFunction(() =>
-      Boolean((window as unknown as { __TERRASTUDIO__?: unknown }).__TERRASTUDIO__),
-    );
+    if (glPolicy === "gpu" && renderEnv.backend !== "gpu") {
+      throw new TerraStudioError(
+        "RESOURCE_LOAD_FAILED",
+        `--gl gpu was requested, but Chromium initialized software WebGL renderer "${renderEnv.renderer}".`,
+        { hint: "Use --gl auto or --gl swiftshader on hosts without GPU WebGL." },
+      );
+    }
 
     if (options.simulateBenignAbort) {
       await page.evaluate(async (assetUrl: string) => {
@@ -510,9 +628,8 @@ export async function createCaptureSession(
       }, options.simulateExternalOriginUrl);
     }
 
-    let renderEnv: RenderEnv | null = null;
-    let mainInitialized = false;
-    let lastMainCamera: CameraState | null = null;
+    let mainInitialized = true;
+    let lastMainCamera: CameraState | null = initialFrame.camera;
 
     async function ensureMainInitialized(state: FrameState): Promise<void> {
       const canReuseMain =
@@ -548,34 +665,13 @@ export async function createCaptureSession(
         throw new TerraStudioError(initRes.code, initRes.message);
       }
 
-      if (!renderEnv) {
-        const isSwiftShader = /swiftshader|llvmpipe|software/i.test(initRes.renderer);
-        renderEnv = {
-          backend: isSwiftShader ? "swiftshader" : "gpu",
-          renderer: initRes.renderer,
-          chromiumVersion: browser.version(),
-          maplibreVersion: initRes.maplibreVersion,
-        };
-
-        if (glPolicy === "gpu" && renderEnv.backend !== "gpu") {
-          throw new TerraStudioError(
-            "RESOURCE_LOAD_FAILED",
-            `--gl gpu was requested, but Chromium initialized software WebGL renderer "${renderEnv.renderer}".`,
-            { hint: "Use --gl auto or --gl swiftshader on hosts without GPU WebGL." },
-          );
-        }
-      }
-
       mainInitialized = true;
       lastMainCamera = state.camera;
     }
 
-    // Initialize once up front so renderEnv is known immediately on session creation
-    await ensureMainInitialized(initialFrame);
-
     return {
       get renderEnv(): RenderEnv {
-        return renderEnv!;
+        return renderEnv;
       },
       async captureTime(timeSeconds: number, frameIndexOverride?: number): Promise<CapturedFrameResult> {
         const state: FrameState = clock.seek(timeSeconds);

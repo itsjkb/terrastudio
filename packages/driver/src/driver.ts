@@ -60,12 +60,10 @@ export class CaptureDriverError extends Error {
   }
 }
 
+type MapLibreModule = typeof import("maplibre-gl");
 export interface MapLibreConstructorModule {
-  Map: new (options: Record<string, unknown>) => MapLibreMap;
-  addProtocol?: (
-    customProtocol: string,
-    loadFn: (params: unknown, abortController: AbortController) => Promise<unknown>,
-  ) => void;
+  Map: MapLibreModule["Map"];
+  addProtocol?: MapLibreModule["addProtocol"];
   version?: string;
 }
 
@@ -78,7 +76,7 @@ export function ensurePmtilesProtocol(maplibregl: MapLibreConstructorModule): vo
   if (pmtilesProtocolRegistered) return;
   if (typeof maplibregl.addProtocol === "function") {
     const protocol = new PmtilesProtocol();
-    maplibregl.addProtocol("pmtiles", protocol.tile as (params: unknown, abortController: AbortController) => Promise<unknown>);
+    maplibregl.addProtocol("pmtiles", protocol.tile);
     pmtilesProtocolRegistered = true;
   }
 }
@@ -163,6 +161,7 @@ export class TerraStudioMapDriver {
   private styleLoaded = false;
   private destroying = false;
   private contextLostRecorded = false;
+  private activeSettleAbort: (() => void) | null = null;
 
   constructor(options: DriverInitOptions) {
     this.mapId = options.mapId ?? "main";
@@ -192,6 +191,7 @@ export class TerraStudioMapDriver {
       trackResize: false,
       attributionControl: false,
       renderWorldCopies: true,
+      pixelRatio: 1,
       canvasContextAttributes: {
         preserveDrawingBuffer: true,
         alpha: true,
@@ -343,10 +343,12 @@ export class TerraStudioMapDriver {
   private waitForSettle(
     beforeRepaint: () => void,
     options?: {
+      timeoutMs?: number;
       externalErrors?: () => ResourceErrorRecord[];
       forceUnsettled?: boolean;
     },
   ): Promise<void> {
+    const effectiveTimeoutMs = options?.timeoutMs ?? this.settleTimeoutMs;
     return new Promise<void>((resolve, reject) => {
       let finished = false;
       let idleObserved = false;
@@ -357,7 +359,22 @@ export class TerraStudioMapDriver {
         clearInterval(poll);
         this.map.off("idle", onIdle);
         this.map.off("error", onError);
+        if (this.activeSettleAbort === abortOnDestroy) {
+          this.activeSettleAbort = null;
+        }
       };
+
+      const abortOnDestroy = () => {
+        if (finished) return;
+        cleanup();
+        reject(
+          new CaptureDriverError(
+            "RESOURCE_LOAD_FAILED",
+            `Map "${this.mapId}" was destroyed while settling.`,
+          ),
+        );
+      };
+      this.activeSettleAbort = abortOnDestroy;
 
       const failIfErrors = (): boolean => {
         this.checkContextLost();
@@ -410,10 +427,10 @@ export class TerraStudioMapDriver {
         reject(
           new CaptureDriverError(
             "SETTLE_TIMEOUT",
-            `Map "${this.mapId}" did not settle within ${this.settleTimeoutMs} ms.`,
+            `Map "${this.mapId}" did not settle within ${effectiveTimeoutMs} ms.`,
           ),
         );
-      }, this.settleTimeoutMs);
+      }, effectiveTimeoutMs);
 
       const poll = setInterval(() => {
         if (finished) return;
@@ -435,6 +452,7 @@ export class TerraStudioMapDriver {
   async applyStaticPose(
     camera: CameraState,
     options?: {
+      timeoutMs?: number;
       externalErrors?: () => ResourceErrorRecord[];
       overrideCameraAfterJump?: Partial<CameraState>;
       forceUnsettled?: boolean;
@@ -494,6 +512,7 @@ export class TerraStudioMapDriver {
   async applyFrame(
     state: FrameState,
     options?: {
+      timeoutMs?: number;
       externalErrors?: () => ResourceErrorRecord[];
       overrideCameraAfterJump?: Partial<CameraState>;
       forceUnsettled?: boolean;
@@ -589,6 +608,9 @@ export class TerraStudioMapDriver {
 
   destroy(): void {
     this.destroying = true;
+    const abort = this.activeSettleAbort;
+    this.activeSettleAbort = null;
+    if (abort) abort();
     this.map.off("webglcontextlost", this.onContextLost);
     const canvas = typeof this.map.getCanvas === "function" ? this.map.getCanvas() : null;
     if (canvas && typeof canvas.removeEventListener === "function") {

@@ -36,7 +36,7 @@ TerraStudio is an **open-source (MIT), code-first, agent-ready GEOlayers** built
 | Tiles | Bundled Natural Earth 1:10m editorial basemap default; optional local Protomaps PMTiles with zero live CDN dependency |
 | Hosts | Standalone video and transparent-overlay clips that drop into Remotion, HyperFrames, DaVinci Resolve, and agent pipelines immediately |
 
-The core stays purely clock-driven so thin Remotion and HyperFrames adapters can wrap the same `seek` later. v0 ships the CLI renderer; adapters are a later milestone, not a rewrite.
+The core stays purely clock-driven so thin Remotion and HyperFrames adapters wrap the same frozen `seek` contract ([`docs/adapter-contract.md`](adapter-contract.md)). v0 ships the CLI renderer, minimal local preview, and frozen adapter contract; standalone framework packages are separate deliverables, not a rewrite.
 
 ---
 
@@ -57,7 +57,7 @@ These are out of scope for v0 and for the product identity:
 | Non-goal | Why |
 | --- | --- |
 | **A custom map renderer** | MapLibre GL JS already rasterizes vector tiles, labels, and GeoJSON. TerraStudio drives MapLibre; it does not reinvent it. |
-| **A browser timeline editor or full GUI** | Headless-first. At most a minimal local preview and a camera coordinate picker later. Authoring is files, not a canvas app. |
+| **A browser timeline editor or full GUI** | Headless-first. `terrastudio preview` is strictly a minimal local seek preview and camera coordinate picker—never a canvas authoring app. Authoring is files. |
 | **A generic multi-channel content workflow engine** | TerraStudio renders map scenes. It does not schedule posts, manage assets across channels, or orchestrate editorial calendars. |
 | **A GIS analysis suite** | No spatial queries, projections toolkit, or data-join workbench beyond what a scene needs to resolve named regions and draw overlays. |
 | **A live / interactive web map SDK** | Playback in a browser is a preview convenience. The contract is seek + capture. |
@@ -98,7 +98,7 @@ Scene file (JSON / TS)
           ▼
    CLI capture  →  PNG / MP4 / alpha overlay
           │
-          └── later: Remotion adapter, HyperFrames adapter (same seek)
+          └── adapters: Remotion / HyperFrames / local preview (same seek; docs/adapter-contract.md)
 ```
 
 The clock core has **no dependency on wall-clock time, `requestAnimationFrame`, or MapLibre**. It takes a resolved scene and a time and returns a `FrameState`. The MapLibre driver is the only piece that talks to WebGL.
@@ -212,7 +212,7 @@ MapLibre GL JS can emit `idle` and report `map.loaded() === true` and `map.areTi
 
 Therefore, the driver MUST attach error monitors **before** constructing any MapLibre instance or loading styles/fonts:
 
-1. **MapLibre `error` listener** on the main map and every inset (`map.on("error", ...)`): authoritative for tile, source, style, glyph, sprite, and WebGL failures (MapLibre automatically ignores its own `AbortError` when cancelling superseded tile requests). Any emitted `error` is fatal.
+1. **MapLibre `error` & WebGL context-loss listeners** on the main map and every inset (`map.on("error", ...)` and `webglcontextlost` on both the map and its WebGL canvas, plus `gl.isContextLost()`): authoritative for tile, source, style, glyph, sprite, and WebGL failures (MapLibre automatically ignores its own `AbortError` when cancelling superseded tile requests, and intentional `loseContext()` during teardown/`destroy()` is ignored). Any emitted `error` or unexpected `webglcontextlost` is fatal `RESOURCE_LOAD_FAILED`. Note: Chromium enforces a per-page limit on simultaneous live WebGL contexts (~16 total, so ~15 simultaneous visible insets is the practical limit before context loss triggers `RESOURCE_LOAD_FAILED`).
 2. **Playwright request/response monitor** (`page.on("requestfailed", ...)` and `page.on("response", ...)`):
    - Any request to a **non-local origin** is aborted immediately and recorded as `RESOURCE_LOAD_FAILED` (enforcing invariant #5).
    - Any **HTTP `4xx`/`5xx`** response for any local asset (bundled Natural Earth data, PMTiles archive/ranges, glyph PBFs, sprites, styles, local fonts, trace GeoJSON) is fatal `RESOURCE_LOAD_FAILED`.
@@ -589,7 +589,7 @@ const SceneV0 = z.object({
 });
 ```
 
-The Zod above is the intended contract. Nested objects in the snippet omit `.strict()` for readability; the implementation applies strict parsing to every object. Every numeric field uses `FiniteNumber = z.number().finite()`, so non-finite JSON numbers (e.g. `1e400`, which `JSON.parse` decodes as `Infinity`) or `NaN` from TypeScript callers fail deterministically with `SCHEMA_INVALID`. Every color override uses `HexColor` (`#RRGGBB` or `#RRGGBBAA`); an 8-digit `#RRGGBBAA` color multiplies its decoded alpha (`AA / 255`) by the layer’s opacity and fade ramp. Top-level `layers[*].id` values must be globally unique across `layers`; `inset.traces[*].id` values are scoped per inset (unique within that inset’s `traces` array; reusing a top-level layer ID inside an inset is valid, while duplicate trace IDs within the same inset fail with `DUPLICATE_LAYER_ID`).
+The Zod above is the intended contract. Nested objects in the snippet omit `.strict()` for readability; the implementation applies strict parsing to every object (including rejecting unknown root keys such as `$schema`—attach [`schemas/scene-v0.1.schema.json`](../schemas/scene-v0.1.schema.json) via editor/workspace settings rather than adding `$schema` inside scene JSON). Every numeric field uses `FiniteNumber = z.number().finite()`, so non-finite JSON numbers (e.g. `1e400`, which `JSON.parse` decodes as `Infinity`) or `NaN` from TypeScript callers fail deterministically with `SCHEMA_INVALID`. Every color override uses `HexColor` (`#RRGGBB` or `#RRGGBBAA`); an 8-digit `#RRGGBBAA` color multiplies its decoded alpha (`AA / 255`) by the layer’s opacity and fade ramp. Top-level `layers[*].id` values must be globally unique across `layers`; `inset.traces[*].id` values are scoped per inset (unique within that inset’s `traces` array; reusing a top-level layer ID inside an inset is valid, while duplicate trace IDs within the same inset fail with `DUPLICATE_LAYER_ID`). Passing the published JSON Schema checks structural/type/pattern constraints only; cross-field temporal (`end >= start`, keyframe ordering, window bounds), zoom (`viewportMinZoom`), region resolution, antimeridian/fit padding, and local asset existence rules are enforced by `terrastudio validate`.
 
 **Validation stage order, constraint-to-code mapping, and cascade suppression:**
 
@@ -700,7 +700,7 @@ Resolution, antimeridian rejection, and padding validation:
   - Zoom: `zoomX = spanX > 0 ? Math.log2(availW / (512 * spanX)) : Infinity`, `zoomY = spanY > 0 ? Math.log2(availH / (512 * spanY)) : Infinity`, `zoom = Math.max(viewportMinZoom(heightPx), Math.min(zoomX, zoomY, maxZoom ?? 22, 22))`.
   - Asymmetric padding center offset: shift the camera center from `(cx, cy)` by `(-dxPx, -dyPx) / (512 * 2^zoom)` (rotated by `bearing` when non-zero), where `dxPx = (padding.left - padding.right) / 2` and `dyPx = (padding.top - padding.bottom) / 2`, so the fitted subject centers inside the padded fit rectangle (e.g. `(540, 930)` on `9:16`). Apply vertical Mercator center clamping and bearing normalization, then store the resolved `{ center, zoom, bearing, pitch }` so `seek` never re-queries geometry.
 
-v0 camera motion is 2D editorial: `pitch` defaults to `0`. Non-zero pitch is accepted by the schema so scenes do not need a version bump later, but Milestone 1–3 treat pitch as optional and emit warning `PITCH_EXPERIMENTAL`.
+v0 camera motion is 2D editorial: `pitch` defaults to `0`. Non-zero pitch is accepted by the schema so scenes do not need a version bump later, but emits warning `PITCH_EXPERIMENTAL`. In addition, if a tilted pose (`pitch > 0`) projects its frustum beyond Web Mercator world bounds (`|lat| > 85.051129°`, which can expose a blank top strip), `validate` emits deterministic warning `CAMERA_HORIZON_EXCEEDS_WORLD`.
 
 ### 6.5 Region highlights with dimmed surroundings
 
@@ -948,7 +948,7 @@ Admin-1 (states, provinces) is **Milestone 2+**. v0 region refs that need admin-
 
 | Code | When |
 | --- | --- |
-| `USAGE_INVALID` | Invalid CLI flags, missing required arguments, invalid `--gl` value, or non-numeric `--at` timestamp (exit `2`) |
+| `USAGE_INVALID` | Invalid CLI flags, missing required arguments, invalid `--gl` / `--codec` / `--port` / `--settle-timeout` (`< 1` or `> 2147483647`) value, disallowed flags on a command (e.g. render-only `--codec`, `--frames-dir`, `--ffmpeg` on `snapshot`), or non-numeric `--at` timestamp (exit `2`) |
 | `SCENE_READ_FAILED` | Scene file cannot be opened or read from disk |
 | `SCENE_JSON_INVALID` | Scene file is not valid JSON |
 | `SCHEMA_VERSION_UNSUPPORTED` | `schemaVersion` present and not `"0.1"` (halts all further validation; missing `schemaVersion` emits `SCHEMA_INVALID`) |
@@ -960,9 +960,9 @@ Admin-1 (states, provinces) is **Milestone 2+**. v0 region refs that need admin-
 | `CAMERA_POSE_MISMATCH` | Applied MapLibre camera after `jumpTo` diverges from `ClockCore` pose beyond §6.4 tolerance |
 | `TIME_OUT_OF_RANGE` | Keyframe, layer window, `seek(t)`, or CLI `--at` timestamp outside `[0, durationSeconds]` |
 | `TRACE_DRAW_DURATION_EXCEEDS_WINDOW` | `trace.drawDuration > window.end - window.start` |
-| `LAYER_TYPE_UNSUPPORTED` | Valid v0 layer type not yet implemented in this milestone build (M1: `trace`, `callout`, `inset`; M2: `inset`) |
-| `THEME_UNSUPPORTED` | Valid v0 theme not yet implemented in this milestone build (M1 rejects non-`editorial-dark` themes) |
-| `BASEMAP_UNSUPPORTED` | Valid v0 `tiles.basemap` PMTiles not yet implemented in this milestone build (M1 rejects `tiles.basemap` until M3 adds PMTiles + auto OSM attribution) |
+| `LAYER_TYPE_UNSUPPORTED` | Valid v0 layer type not enabled in the active milestone build (reachable via `validateScene` `supportedLayerTypes` option; all v0 types enabled in M3/M4) |
+| `THEME_UNSUPPORTED` | Valid v0 theme not enabled in the active milestone build (reachable via `validateScene` `supportedThemes` option; all 3 themes enabled in M2–M4) |
+| `BASEMAP_UNSUPPORTED` | Valid v0 `tiles.basemap` PMTiles not enabled in the active milestone build (reachable via `validateScene` `allowExternalBasemap: false`; enabled in M3/M4) |
 | `REGION_UNKNOWN` | No feature for the ref |
 | `REGION_AMBIGUOUS` | Alias maps to more than one feature |
 | `REGION_ADMIN_LEVEL_UNSUPPORTED` | Admin-1 requested in v0 |
@@ -970,19 +970,20 @@ Admin-1 (states, provinces) is **Milestone 2+**. v0 region refs that need admin-
 | `FIT_ANTIMERIDIAN` | Fit region crosses ±180° (`crossesAntimeridian: true`) or union bbox spans `> 180°` longitude |
 | `FIT_PADDING_EXCEEDS_VIEWPORT` | Opposing fit padding sum leaves zero or negative fit area in target viewport (main canvas or inset) |
 | `TILESET_MISSING` | Referenced `tiles.basemap` archive or required local glyphs/sprites/fonts not found on disk |
-| `TILESET_UNREADABLE` | Local PMTiles header / magic invalid or unreadable |
+| `TILESET_UNREADABLE` | Local PMTiles header / magic invalid, unreadable, or archive truncated (directory, metadata, or tile-data offset + length exceeds file size) |
 | `TILESET_COVERAGE_INCOMPLETE` | Local PMTiles archive header bounds do not cover a sampled viewport bbox, or `header.minZoom > sampleZoom` (overzoom above `header.maxZoom` is allowed) |
 | `DUPLICATE_LAYER_ID` | Two top-level layers share an `id`, or two traces inside the same inset share an `id` |
 | `INSET_FRAME_OVERFLOW` | Normalized inset rectangle leaves `[0, 1]` canvas bounds (`x < 0`, `y < 0`, `x + width > 1`, or `y + height > 1`) |
 | `INSET_FRAME_TOO_SMALL` | Edge-rounded inset pixel viewport has `widthPx < 1` or `heightPx < 1` |
 | `GEOJSON_INVALID` | Trace geojson missing, unreadable, or wrong geometry type |
 | `SNAPSHOT_FILENAME_COLLISION` | Two distinct explicit `--at` timestamps format to the same 3-decimal filename (`<id>@t<seconds>.png`) |
-| `RESOURCE_LOAD_FAILED` | Required tile, glyph, sprite, local font, GeoJSON asset, WebGL init (`--gl gpu`), or disallowed external request failed before or during settle |
+| `RESOURCE_LOAD_FAILED` | Required tile, glyph, sprite, local font, GeoJSON asset, WebGL init (`--gl gpu`) or unexpected `webglcontextlost` (e.g. exceeding Chromium’s ~15 simultaneous visible inset context limit), or disallowed external request failed before or during settle |
 | `SETTLE_TIMEOUT` | Map or visible inset did not settle before capture (with zero resource errors) |
 | `FFMPEG_MISSING` | Configured or system `ffmpeg` binary not found when running `render` |
 | `FFMPEG_FAILED` | `ffmpeg` exited non-zero or lacks a required encoder (`libx264` / `prores_ks`) |
-| `OUTPUT_WRITE_FAILED` | Failed to create output directory or write PNG, `snapshot.json`, or video output |
+| `OUTPUT_WRITE_FAILED` | Failed to create output directory, bind the requested `preview` port (`EADDRINUSE`/`EACCES`), or write PNG, `snapshot.json`, extract, or video output |
 | `PITCH_EXPERIMENTAL` | Warning: non-zero pitch in v0 |
+| `CAMERA_HORIZON_EXCEEDS_WORLD` | Warning: tilted camera (`pitch > 0`) projects top frustum edge beyond Web Mercator world bounds (`\|lat\| > 85.051129°`) |
 
 Every error object:
 
@@ -1011,7 +1012,7 @@ Headless frame-by-frame capture **must not** depend on live public tile CDNs. Fl
 
 - **Default (bundled Natural Earth 1:10m editorial basemap):** When `canvas.background === "theme"` and `tiles.basemap` is omitted, TerraStudio renders the bundled Natural Earth 1:10m editorial basemap from `@terrastudio/data` (public domain, zero downloads, no ODbL attribution badge).
 - **Optional city-scale upgrade (local Protomaps PMTiles):** When `tiles.basemap` is supplied, it points to a local PMTiles archive served from disk via the loopback capture server (`pmtiles://` protocol inside the capture page). TerraStudio automatically renders the deterministic **`© OpenStreetMap`** badge on every frame (including snapshots, insets, and transparent exports using that source; see [`docs/editorial-visual-spec.md`](editorial-visual-spec.md#3-safe-areas-and-attribution)).
-- **PMTiles header coverage check (`TILESET_COVERAGE_INCOMPLETE`):** Because PMTiles cannot distinguish an intentionally empty tile from an out-of-extract tile at fetch time, `validate` reads the PMTiles v3 header (`minLon`, `minLat`, `maxLon`, `maxLat`, `minZoom`, `maxZoom`) and evaluates a deterministic sample set: **every encoded frame `t = i / fps` (`i = 0 .. frameCount - 1`), plus `t = durationSeconds`, plus each inset’s static viewport**. For every sample, `validate` requires `header.minZoom <= sampleZoom` and `headerBounds ⊇ sampleViewportBbox`. Vector-tile **overzoom** (`sampleZoom > header.maxZoom`, e.g. a Protomaps planet archive with `maxZoom: 15` rendered at camera zoom `16`) is explicitly **allowed**. If any sample falls outside `headerBounds` or below `header.minZoom`, `validate` fails deterministically with **`TILESET_COVERAGE_INCOMPLETE`**.
+- **PMTiles header integrity and coverage check (`TILESET_UNREADABLE`, `TILESET_COVERAGE_INCOMPLETE`):** `validate` verifies the PMTiles v3 magic/header and checks that `rootDirectory`, `jsonMetadata`, `leafDirectory`, and `tileData` `offset + length` all fit within the file size (rejecting truncated archives upfront with `TILESET_UNREADABLE`). Because PMTiles cannot distinguish an intentionally empty tile from an out-of-extract tile at fetch time, `validate` also evaluates the PMTiles v3 header (`minLon`, `minLat`, `maxLon`, `maxLat`, `minZoom`, `maxZoom`) against a deterministic sample set: **every encoded frame `t = i / fps` (`i = 0 .. frameCount - 1`), plus `t = durationSeconds`, plus each inset’s static viewport**. For every sample, `validate` requires `header.minZoom <= sampleZoom` and `headerBounds ⊇ sampleViewportBbox`. Vector-tile **overzoom** (`sampleZoom > header.maxZoom`, e.g. a Protomaps planet archive with `maxZoom: 15` rendered at camera zoom `16`) is explicitly **allowed**. If any sample falls outside `headerBounds` or below `header.minZoom`, `validate` fails deterministically with **`TILESET_COVERAGE_INCOMPLETE`**.
 - **Basemap-free transparent overlay:** When `canvas.background === "transparent"` and `tiles.basemap` is omitted, no basemap is drawn and no OSM attribution badge appears.
 - **Local fonts, glyphs, sprites, and overlays:** Pinned local Noto Sans font faces (`500`/`600`/`700`), local MapLibre glyphs, sprites, and Natural Earth Admin-0 TopoJSON live on disk inside `@terrastudio/data`.
 - `validate`, `snapshot`, and `render` refuse to proceed if a supplied `tiles.basemap` archive or required local font/glyph/sprite asset is missing (`TILESET_MISSING`), corrupt (`TILESET_UNREADABLE`), or lacks required geographic/minZoom coverage (`TILESET_COVERAGE_INCOMPLETE`).
@@ -1088,8 +1089,9 @@ Renders still PNGs at the given times (seconds) via Playwright `page.screenshot`
 
 Filesystem write errors creating `--out` or writing PNGs / `snapshot.json` fail with `OUTPUT_WRITE_FAILED` (exit `1`).
 
-**Timestamp validation and filename collision rules:**
+**Timestamp validation, flag strictness, and filename collision rules:**
 
+- Render-only flags (`--codec`, `--frames-dir`, `--ffmpeg`) are rejected on `snapshot` with `USAGE_INVALID` (exit `2`).
 - Non-numeric or non-finite `--at` values fail with `USAGE_INVALID` (exit `2`).
 - Any timestamp outside `[0, durationSeconds]` fails with `TIME_OUT_OF_RANGE` (exit `1`) before launching Chromium.
 - Numerically identical `--at` timestamps (e.g. `--at 2.5,2.500`) are deduplicated so each distinct timestamp is captured once.
@@ -1119,7 +1121,7 @@ Seeks every frame, settles, and encodes via **system `ffmpeg`** (configurable vi
 | `theme` | `h264` | `.mp4` (`yuv420p`, BT.709 / TV range) | Drop into any NLE or compositor |
 | `transparent` | `prores4444` | `.mov` (ProRes 4444 alpha, BT.709 / TV range) or `png` sequence directory | Straight-alpha PNGs encoded with alpha for Resolve / Remotion / HyperFrames |
 
-Flags: `--codec <h264|prores4444|png>` overrides the default (`h264` on a `transparent` canvas, or an `--out` extension mismatching `.mp4` for `h264` / `.mov` for `prores4444`, fails with `USAGE_INVALID` exit `2`; for `--codec png`, `--out` is an output directory receiving `frame-%05d.png`). `--settle-timeout <ms>` (positive integer, default `30000`, invalid value → `USAGE_INVALID` exit `2`) configures the per-frame settle timeout for `snapshot` and `render`. `cache warm` refuses to overwrite its own source archive (comparing resolved real paths) with `OUTPUT_WRITE_FAILED`. v0 records the exact FFmpeg invocation (when applicable) and `renderEnv` in `--json` output for reproducibility.
+Flags: `--codec <h264|prores4444|png>` overrides the default (`h264` on a `transparent` canvas, or an `--out` extension mismatching `.mp4` for `h264` / `.mov` for `prores4444`, fails with `USAGE_INVALID` exit `2`; for `--codec png`, `--out` is an output directory receiving `frame-%05d.png`). `--settle-timeout <ms>` (positive integer in `[1, 2147483647]`—bounded by Node’s 32-bit signed `setTimeout` maximum—default `30000`, invalid value → `USAGE_INVALID` exit `2`) configures the per-frame settle timeout for `snapshot` and `render`. `cache warm` refuses to overwrite its own source archive (comparing resolved real paths) with `OUTPUT_WRITE_FAILED`. v0 records the exact FFmpeg invocation (when applicable) and `renderEnv` in `--json` output for reproducibility.
 
 Success (`--json`, default stdin pipe):
 
@@ -1171,9 +1173,36 @@ Settle numbers are measured, not promised, until Milestone 1 has real hardware d
 
 ---
 
-## 9. Preview (explicitly later)
+## 9. Minimal local preview (`terrastudio preview`)
 
-A minimal local preview (`terrastudio preview`) and a camera coordinate picker may land after the CLI renderer is trustworthy. They must call the same `seek` + apply path. They are not a timeline editor.
+```text
+terrastudio preview scene.scene.json [--port <n>] [--json] [--quiet]
+```
+
+`terrastudio preview` serves a minimal local loopback preview UI and camera coordinate picker (strictly honoring §4 non-goals: it is **not** a timeline editor, and never calls `play`, `flyTo`, or `easeTo`).
+
+- Validates the scene first (failing with the standard `validate` errors and exit `1` if invalid; invalid `--port` outside `0..65535` or disallowed capture flags `--gl`, `--at`, `--keyframes`, `--out`, `--codec`, `--frames-dir`, `--ffmpeg` fail with `USAGE_INVALID` exit `2`; an already-in-use port fails with `OUTPUT_WRITE_FAILED` exit `1`).
+- Binds strictly to loopback (`127.0.0.1`, ephemeral port by default or `--port <n>`), enforces a strict `Host` header allowlist (blocking DNS rebinding with HTTP `403`), emits zero CORS headers, and serves only allowlisted static/JSON routes: `GET /` (bare static HTML with zero inline scene strings), `GET /preview.json` (`PreviewSceneConfig`), `GET /frame?t=<seconds>` (`ClockCore.seek(t)` raw `FrameState`), `/driver/preview-page.js`, `/driver/preview-ui.css`, `/vendor/maplibre-gl.{js,css}`, `/assets/...`, and optional `/tiles/basemap.pmtiles`.
+- Renders the MapLibre viewport at exact native `width × height` (`1080×1920` or `1920×1080`, `pixelRatio: 1`) scaled to fit via CSS transform, driven strictly through `ClockCore.seek(t)` and `TerraStudioMapDriver`.
+- Provides deterministic time scrubbing with keyframe markers, `±1` frame stepping, live hovered / click-picked `[lng, lat]` unprojection (including visible insets), and 1-click copyable JSON keyframe/callout snippets (XSS-safe DOM rendering). Shuts down cleanly on `SIGINT`/`SIGTERM`.
+- With `--json`, emits a single frozen `PreviewInfo` JSON object to stdout once listening (and nothing else to stdout afterwards):
+
+```json
+{
+  "ok": true,
+  "id": "cyprus-eastern-med-10s",
+  "url": "http://127.0.0.1:4173/",
+  "host": "127.0.0.1",
+  "port": 4173,
+  "preset": "9:16",
+  "width": 1080,
+  "height": 1920,
+  "fps": 30,
+  "durationSeconds": 10,
+  "frameCount": 300,
+  "keyframes": [0, 2.2, 2.5, 3, 5.2, 5.5, 6.8, 7, 9.4, 9.966666666666667, 10]
+}
+```
 
 ---
 
@@ -1344,6 +1373,8 @@ Keeping `@terrastudio/core` and `@terrastudio/driver` separate from `@terrastudi
 ## 13. References
 
 - [Editorial 2D visual specification](editorial-visual-spec.md) — themes, Noto Sans typography, safe areas, attribution badge, motion grammar, and visual QA criteria
+- [Adapter contract](adapter-contract.md) — frozen v0 `@terrastudio/core` / `@terrastudio/driver` host contract for Remotion, HyperFrames, and local preview
+- [Frozen v0.1 JSON Schema](../schemas/scene-v0.1.schema.json) — generated from `@terrastudio/core` Zod schema (`npm run schema:build`)
 - [MapLibre GL JS](https://maplibre.org/maplibre-gl-js/docs/) — renderer; `jumpTo`, `areTilesLoaded`, `idle`
 - [Natural Earth](https://www.naturalearthdata.com/) — public-domain Admin-0 geometry
 - [PMTiles](https://docs.protomaps.com/pmtiles/) — single-file tile archives
@@ -1354,4 +1385,4 @@ Keeping `@terrastudio/core` and `@terrastudio/driver` separate from `@terrastudi
 
 ---
 
-*TerraStudio v0 spec — pre-release. Implementation has not started.*
+*TerraStudio v0 spec — `schemaVersion: "0.1"` frozen for v0.*
