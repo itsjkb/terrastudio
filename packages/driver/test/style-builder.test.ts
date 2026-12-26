@@ -27,6 +27,7 @@ const layer = {
   stroke: { color: highlight.stroke.color, baseOpacity: 1, width: highlight.stroke.width },
 };
 const options: StyleOptions = {
+  theme: "editorial-dark",
   background: "theme",
   glyphs: "http://127.0.0.1:8000/glyphs/{fontstack}/{range}.pbf",
   land: "/land.geojson",
@@ -34,6 +35,10 @@ const options: StyleOptions = {
   labels,
   regionLayers: [layer],
   regions: [region],
+  traceLayers: [],
+  traces: [],
+  calloutRegionCodes: [],
+  geographicLayerOrder: [{ type: "regionHighlight", id: region.id }],
   geometryByCode: { CYP: getRegionGeometry("CYP")! },
 };
 
@@ -43,9 +48,10 @@ function styleAtTime(scene: unknown) {
   const result = validateScene(scene);
   if (!result.ok) throw new Error(JSON.stringify(result.errors));
   const clock = createClock(result.resolved);
-  return (time: number) => buildStyle({
-    ...options, regionLayers: result.resolved.layers, regions: clock.seek(time).regions,
-  });
+  return (time: number) => {
+    const { regions, geographicLayerOrder } = clock.seek(time);
+    return buildStyle({ ...options, regionLayers: result.resolved.regionLayers, regions, geographicLayerOrder });
+  };
 }
 
 describe("editorial-dark", () => {
@@ -152,7 +158,12 @@ describe("editorial-dark", () => {
 
   it("keeps authored order without a basemap on transparent canvases and omits disabled dim", () => {
     const second = { ...region, id: "other", dim: { ...region.dim, enabled: false } };
-    const style = buildStyle({ ...options, background: "transparent", regions: [region, second] });
+    const style = buildStyle({
+      ...options,
+      background: "transparent",
+      regions: [region, second],
+      geographicLayerOrder: [region, second].map(({ id }) => ({ type: "regionHighlight", id })),
+    });
     expect(style.glyphs).toBeUndefined();
     expect(style.layers.map((layer) => layer.id)).toEqual([
       "region:highlight-cy:dim", "region:highlight-cy:fill", "region:highlight-cy:outline",
@@ -184,7 +195,7 @@ describe("editorial-dark", () => {
     expect(custom.regions).toEqual(["CYP"]);
     expect(custom.dim.opacity).toBeCloseTo(0.58 * (128 / 255) * 0.5);
     expect(custom.stroke.opacity).toBeCloseTo((64 / 255) * 0.5);
-    const style = buildStyle({ ...options, regionLayers: result.resolved.layers, regions: [custom] });
+    const style = buildStyle({ ...options, regionLayers: result.resolved.regionLayers, regions: [custom] });
     expect(style.layers[4].paint).toMatchObject({
       "fill-color": "#102030", "fill-opacity": custom.dim.opacity,
     });

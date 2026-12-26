@@ -63,18 +63,38 @@ export { resolveFitCamera } from "./fit.js";
 export type { FitResolutionResult, ResolvedCameraPose } from "./fit.js";
 
 export {
+  EMPTY_MULTI_LINESTRING,
+  extractRegionExteriorRings,
+  loadTraceGeoJson,
+  precomputeTraceLines,
+  sliceTraceGeometry,
+  THEME_TRACE_DEFAULTS,
+} from "./trace.js";
+export type {
+  LoadTraceGeoJsonResult,
+  PrecomputedTraceGeometry,
+  PrecomputedTracePart,
+  ThemeTraceDefaults,
+} from "./trace.js";
+
+export {
   M1_SUPPORTED_LAYER_TYPES,
   M1_SUPPORTED_THEMES,
+  M2_SUPPORTED_LAYER_TYPES,
+  M2_SUPPORTED_THEMES,
   resolveBasemapPath,
   THEME_REGION_DEFAULTS,
   validateScene,
 } from "./validate.js";
 export type {
   BasemapKind,
+  ResolvedCalloutLayer,
   ResolvedKeyframe,
+  ResolvedLayer,
   ResolvedRegionEntry,
   ResolvedRegionHighlightLayer,
   ResolvedScene,
+  ResolvedTraceLayer,
   ThemeRegionDefaults,
   ValidateSceneOptions,
   ValidateSceneResult,
@@ -87,8 +107,12 @@ export type {
   CameraState,
   ClockCore,
   FrameState,
+  GeographicLayerRef,
   InsetState,
   RegionLayerState,
   Seconds,
   TraceLayerState,
 } from "./clock.js";
+
+export { computeKeyframes, formatSnapshotSeconds, isFrameAligned } from "./keyframes.js";
+export type { KeyframeSample } from "./keyframes.js";

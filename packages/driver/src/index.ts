@@ -1,7 +1,14 @@
-export { EDITORIAL_DARK_THEME } from "./themes/editorial-dark.js";
-export type { ThemeTokens } from "./themes/types.js";
-export { applyRegionPaint, buildStyle } from "./style-builder.js";
+export {
+  CASPIAN_NIGHT_THEME,
+  EDITORIAL_DARK_THEME,
+  EDITORIAL_LIGHT_THEME,
+  getTheme,
+} from "./themes/index.js";
+export type { ThemeId, ThemeTokens } from "./themes/index.js";
+export { applyFrameLayers, applyRegionPaint, buildStyle } from "./style-builder.js";
 export type { StyleOptions } from "./style-builder.js";
+export { cardPlacement, MIN_CARD_HEIGHT, renderCallouts } from "./callout-overlay.js";
+export type { CalloutDiagnostic } from "./callout-overlay.js";
 export {
   CaptureDriverError,
   POSE_TOLERANCES,

@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_FIT_PADDING,
+  M1_SUPPORTED_LAYER_TYPES,
+  M1_SUPPORTED_THEMES,
   PRESET_DIMS,
   resolveFitCamera,
   validateScene,
@@ -38,12 +40,17 @@ describe("@terrastudio/core validateScene — Milestone 1 golden error lists", (
     expect(res.warnings).toEqual([]);
     expect(res.resolved.camera.keyframes).toHaveLength(4);
     expect(res.resolved.layers).toHaveLength(1);
-    expect(res.resolved.layers[0].regions).toEqual(["CYP"]);
+    expect(res.resolved.regionLayers).toHaveLength(1);
+    expect(res.resolved.regionLayers[0].regions).toEqual(["CYP"]);
   });
 
   it("rejects full §6.9 scene through M1 validate with exactly 3 LAYER_TYPE_UNSUPPORTED at layers[1..3]", () => {
     const raw = loadFixture("cyprus-full.scene.json");
-    const res = validateScene(raw);
+    const res = validateScene(raw, {
+      supportedLayerTypes: M1_SUPPORTED_LAYER_TYPES,
+      supportedThemes: M1_SUPPORTED_THEMES,
+      allowAliases: false,
+    });
     expect(res.ok).toBe(false);
     if (res.ok) return;
 
@@ -250,7 +257,7 @@ describe("@terrastudio/core validateScene — Milestone 1 golden error lists", (
     const res = validateScene(raw);
     expect(res.ok).toBe(true);
     if (!res.ok) return;
-    expect(res.resolved.layers[0].regions).toEqual(["FRA", "NOR", "CYP"]);
+    expect(res.resolved.regionLayers[0].regions).toEqual(["FRA", "NOR", "CYP"]);
   });
 
   it("emits PITCH_EXPERIMENTAL warning for non-zero pitch while still validating", () => {
@@ -354,11 +361,14 @@ describe("@terrastudio/core validateScene — Milestone 1 golden error lists", (
     ]);
   });
 
-  it("M2: rejects non-editorial-dark themes in Milestone 1 validate with THEME_UNSUPPORTED", () => {
+  it("M2: rejects non-editorial-dark themes under M1 options with THEME_UNSUPPORTED", () => {
     for (const theme of ["editorial-light", "caspian-night"]) {
       const raw = loadFixture("cyprus-m1.scene.json");
       raw.theme = theme;
-      const res = validateScene(raw);
+      const res = validateScene(raw, {
+        supportedLayerTypes: M1_SUPPORTED_LAYER_TYPES,
+        supportedThemes: M1_SUPPORTED_THEMES,
+      });
       expect(res.ok).toBe(false);
       if (res.ok) continue;
       expect(res.errors.map((e) => `${e.code}@${e.path}`)).toEqual([
@@ -398,7 +408,7 @@ describe("@terrastudio/core validateScene — Milestone 1 golden error lists", (
       }
     }
 
-    // Repro 3: unsupported trace with unknown key + layers[0].regions=["XX"]
+    // Repro 3: unsupported inset (or M1 trace) with unknown key + layers[0].regions=["XX"]
     {
       const raw = loadFixture("cyprus-m1.scene.json");
       raw.layers[0].regions = ["XX"];
@@ -409,7 +419,10 @@ describe("@terrastudio/core validateScene — Milestone 1 golden error lists", (
         window: { start: 3, end: 10 },
         source: { kind: "regionBorder", region: "CY" },
       });
-      const res = validateScene(raw);
+      const res = validateScene(raw, {
+        supportedLayerTypes: M1_SUPPORTED_LAYER_TYPES,
+        supportedThemes: M1_SUPPORTED_THEMES,
+      });
       expect(res.ok).toBe(false);
       if (!res.ok) {
         expect(res.errors.map((e) => `${e.code}@${e.path}`)).toEqual([

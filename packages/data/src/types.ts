@@ -6,6 +6,7 @@ export interface RegionMetadata {
   isoA3: string | null;
   name: string;
   formalName: string | null;
+  aliases: string[];
   bbox: [number, number, number, number];
   crossesAntimeridian: boolean;
   labelPoint: [number, number];

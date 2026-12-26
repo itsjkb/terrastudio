@@ -4,6 +4,7 @@ import path from "node:path";
 import {
   DATASET_VERSION,
   getBundledAssetPaths,
+  getRegionGeometry,
   loadRegionIndex,
   type RegionIndexFile,
   type RegionMetadata,
@@ -41,6 +42,13 @@ import {
   ThemeId,
   TraceLayer,
 } from "./schema.js";
+import {
+  extractRegionExteriorRings,
+  loadTraceGeoJson,
+  type PrecomputedTraceGeometry,
+  precomputeTraceLines,
+  THEME_TRACE_DEFAULTS,
+} from "./trace.js";
 
 export type BasemapKind = "bundled-natural-earth" | "pmtiles" | "none";
 
@@ -114,6 +122,42 @@ export interface ResolvedRegionHighlightLayer {
   };
 }
 
+export interface ResolvedTraceLayer {
+  type: "trace";
+  id: string;
+  window: { start: number; end: number };
+  drawDuration: number;
+  easing: EasingName;
+  fadeOut: number;
+  sourceKind: "regionBorder" | "route" | "geojson";
+  regionCode?: string; // ADM0_A3 when sourceKind === "regionBorder"
+  stroke: {
+    color: string; // #RRGGBB
+    baseOpacity: number; // AA/255
+    width: number;
+  };
+  geometry: PrecomputedTraceGeometry;
+}
+
+export interface ResolvedCalloutLayer {
+  type: "callout";
+  id: string;
+  window: { start: number; end: number };
+  anchor: [number, number]; // [lng, lat]
+  regionCode?: string; // ADM0_A3 when anchored to a region
+  anchorMode?: "centroid" | "labelPoint";
+  title: string;
+  subtitle?: string;
+  placement: "above" | "below" | "left" | "right";
+  fadeIn: number;
+  fadeOut: number;
+}
+
+export type ResolvedLayer =
+  | ResolvedRegionHighlightLayer
+  | ResolvedTraceLayer
+  | ResolvedCalloutLayer;
+
 export interface ResolvedRegionEntry {
   ref: string;
   adm0A3: string;
@@ -143,7 +187,14 @@ export interface ResolvedScene {
   camera: {
     keyframes: ResolvedKeyframe[];
   };
-  layers: ResolvedRegionHighlightLayer[];
+  /** All resolved scene layers in authored painter's z-order. */
+  layers: ResolvedLayer[];
+  /** Typed subsets preserving authored order. */
+  regionLayers: ResolvedRegionHighlightLayer[];
+  traceLayers: ResolvedTraceLayer[];
+  calloutLayers: ResolvedCalloutLayer[];
+  /** Deduplicated ADM0_A3 codes anchored by positive-window region callouts (suppress basemap labels for whole scene). */
+  calloutRegionCodes: string[];
   resolvedRegions: ResolvedRegionEntry[];
 }
 
@@ -177,13 +228,13 @@ export type ValidateSceneResult =
 
 export interface ValidateSceneOptions {
   scenePath?: string;
-  /** Default Milestone 1: regionHighlight only (rejects trace, callout, inset with LAYER_TYPE_UNSUPPORTED). */
+  /** Default Milestone 2: regionHighlight, trace, callout (rejects inset with LAYER_TYPE_UNSUPPORTED). */
   supportedLayerTypes?: ReadonlySet<string>;
-  /** Default Milestone 1: editorial-dark only (rejects editorial-light / caspian-night with THEME_UNSUPPORTED). */
+  /** Default Milestone 2: all 3 editorial themes (editorial-light, editorial-dark, caspian-night). */
   supportedThemes?: ReadonlySet<string>;
-  /** Default Milestone 1: false (rejects tiles.basemap with BASEMAP_UNSUPPORTED until M3 adds PMTiles + auto OSM attribution). */
+  /** Default Milestone 2: false (rejects tiles.basemap with BASEMAP_UNSUPPORTED until M3 adds PMTiles + auto OSM attribution). */
   allowExternalBasemap?: boolean;
-  /** Default Milestone 1: false (alias table lands in Milestone 2). */
+  /** Default Milestone 2: true (full alias table + _eh resolution). */
   allowAliases?: boolean;
   /** Default true: verify bundled fonts/glyphs/basemap assets (and optional PMTiles when enabled) exist on disk. */
   checkAssetsOnDisk?: boolean;
@@ -195,6 +246,17 @@ export interface ValidateSceneOptions {
 
 export const M1_SUPPORTED_LAYER_TYPES: ReadonlySet<string> = new Set(["regionHighlight"]);
 export const M1_SUPPORTED_THEMES: ReadonlySet<string> = new Set(["editorial-dark"]);
+
+export const M2_SUPPORTED_LAYER_TYPES: ReadonlySet<string> = new Set([
+  "regionHighlight",
+  "trace",
+  "callout",
+]);
+export const M2_SUPPORTED_THEMES: ReadonlySet<string> = new Set([
+  "editorial-light",
+  "editorial-dark",
+  "caspian-night",
+]);
 
 const VALID_V0_LAYER_TYPES = new Set(["regionHighlight", "trace", "callout", "inset"]);
 const ALLOWED_ROOT_KEYS = new Set([
@@ -356,10 +418,10 @@ export function validateScene(
   rawInput: unknown,
   options?: ValidateSceneOptions,
 ): ValidateSceneResult {
-  const supportedLayerTypes = options?.supportedLayerTypes ?? M1_SUPPORTED_LAYER_TYPES;
-  const supportedThemes = options?.supportedThemes ?? M1_SUPPORTED_THEMES;
+  const supportedLayerTypes = options?.supportedLayerTypes ?? M2_SUPPORTED_LAYER_TYPES;
+  const supportedThemes = options?.supportedThemes ?? M2_SUPPORTED_THEMES;
   const allowExternalBasemap = options?.allowExternalBasemap ?? false;
-  const allowAliases = options?.allowAliases ?? false;
+  const allowAliases = options?.allowAliases ?? true;
   const checkAssetsOnDisk = options?.checkAssetsOnDisk ?? true;
   const warnings: ValidationIssue[] = [];
   const errors: ValidationIssue[] = [];
@@ -452,7 +514,7 @@ export function validateScene(
     }
   }
 
-  // Top-level theme (M2: reject non-editorial-dark in M1 with THEME_UNSUPPORTED)
+  // Top-level theme
   const themeRes = ThemeId.safeParse(rawInput.theme);
   let parsedTheme: SceneV0Type["theme"] = "editorial-dark";
   if (!themeRes.success) {
@@ -690,8 +752,14 @@ export function validateScene(
   }
 
   // 4. Layers validation & resolution in array order (Rules 4, 5, 6, 7)
-  const themeDefaults = THEME_REGION_DEFAULTS[parsedTheme];
-  const resolvedLayers: ResolvedRegionHighlightLayer[] = [];
+  const themeRegionDefaults = THEME_REGION_DEFAULTS[parsedTheme];
+  const themeTraceDefaults = THEME_TRACE_DEFAULTS[parsedTheme];
+  const resolvedLayers: ResolvedLayer[] = [];
+  const resolvedRegionLayers: ResolvedRegionHighlightLayer[] = [];
+  const resolvedTraceLayers: ResolvedTraceLayer[] = [];
+  const resolvedCalloutLayers: ResolvedCalloutLayer[] = [];
+  const calloutRegionCodes: string[] = [];
+  const seenCalloutRegionCodes = new Set<string>();
   const parsedLayers: SceneV0Type["layers"] = [];
 
   if (!Array.isArray(rawInput.layers)) {
@@ -720,8 +788,12 @@ export function validateScene(
       }
 
       // Rule 7: LAYER_TYPE_UNSUPPORTED on layers[i] suppresses ALL other codes under layers[i]
-      // (without blocking sibling layers!)
+      // (without blocking sibling layers). Record id in seenIds before skipping (N1) so a later
+      // supported layer with the same id still emits DUPLICATE_LAYER_ID.
       if (!supportedLayerTypes.has(rawType)) {
+        if (typeof rawLayer.id === "string" && rawLayer.id.length > 0) {
+          seenIds.add(rawLayer.id);
+        }
         errors.push(
           makeIssue(
             "LAYER_TYPE_UNSUPPORTED",
@@ -805,18 +877,20 @@ export function validateScene(
 
         if (layerParsed && layerParsed.type === "regionHighlight") {
           const dimEnabled = layerParsed.dim !== undefined;
-          const dimParsed = parseHexColor(layerParsed.dim?.color ?? themeDefaults.dimColor);
+          const dimParsed = parseHexColor(layerParsed.dim?.color ?? themeRegionDefaults.dimColor);
           const dimOpacity = dimEnabled
-            ? (layerParsed.dim?.opacity ?? themeDefaults.dimOpacity)
+            ? (layerParsed.dim?.opacity ?? themeRegionDefaults.dimOpacity)
             : 0;
-          const fillParsed = parseHexColor(layerParsed.fill?.color ?? themeDefaults.fillColor);
-          const fillOpacity = layerParsed.fill?.opacity ?? themeDefaults.fillOpacity;
-          const strokeParsed = parseHexColor(
-            layerParsed.stroke?.color ?? themeDefaults.strokeColor,
+          const fillParsed = parseHexColor(
+            layerParsed.fill?.color ?? themeRegionDefaults.fillColor,
           );
-          const strokeWidth = layerParsed.stroke?.width ?? themeDefaults.strokeWidth;
+          const fillOpacity = layerParsed.fill?.opacity ?? themeRegionDefaults.fillOpacity;
+          const strokeParsed = parseHexColor(
+            layerParsed.stroke?.color ?? themeRegionDefaults.strokeColor,
+          );
+          const strokeWidth = layerParsed.stroke?.width ?? themeRegionDefaults.strokeWidth;
 
-          resolvedLayers.push({
+          const resolvedLayer: ResolvedRegionHighlightLayer = {
             type: "regionHighlight",
             id: layerParsed.id,
             regions: dedupCodes,
@@ -834,10 +908,12 @@ export function validateScene(
             },
             stroke: {
               color: strokeParsed.rgb,
-              baseOpacity: themeDefaults.strokeOpacity * strokeParsed.alpha,
+              baseOpacity: themeRegionDefaults.strokeOpacity * strokeParsed.alpha,
               width: strokeWidth,
             },
-          });
+          };
+          resolvedLayers.push(resolvedLayer);
+          resolvedRegionLayers.push(resolvedLayer);
         }
       } else if (rawType === "trace") {
         const dd = rawLayer.drawDuration;
@@ -856,6 +932,162 @@ export function validateScene(
               [...layerPath, "drawDuration"],
             ),
           );
+        }
+
+        // Resolve trace source (runs even if sibling stroke/window field failed)
+        const rawSource = isPlainObject(rawLayer.source) ? rawLayer.source : null;
+        let resolvedTraceLines: [number, number][][] | null = null;
+        let traceRegionCode: string | undefined;
+
+        if (rawSource && rawSource.kind === "regionBorder") {
+          const refCheck = RegionRef.safeParse(rawSource.region);
+          if (refCheck.success) {
+            const r = resolveRegionRef(refCheck.data as RegionRefType, index, { allowAliases });
+            if (!r.ok) {
+              errors.push(
+                makeIssue(r.code, r.message, [...layerPath, "source", "region"], r.hint),
+              );
+            } else {
+              recordResolved(r.refLabel, r.region);
+              traceRegionCode = r.region.adm0A3;
+              const geom = getRegionGeometry(r.region.adm0A3);
+              if (!geom) {
+                errors.push(
+                  makeIssue(
+                    "GEOJSON_INVALID",
+                    `Bundled Admin-0 geometry missing for "${r.region.adm0A3}".`,
+                    [...layerPath, "source", "region"],
+                  ),
+                );
+              } else {
+                const rings = extractRegionExteriorRings(geom);
+                if (rings.length === 0) {
+                  errors.push(
+                    makeIssue(
+                      "GEOJSON_INVALID",
+                      `Admin-0 geometry for "${r.region.adm0A3}" has no valid exterior rings.`,
+                      [...layerPath, "source", "region"],
+                    ),
+                  );
+                } else {
+                  resolvedTraceLines = rings;
+                }
+              }
+            }
+          }
+        } else if (rawSource && rawSource.kind === "route") {
+          if (layerParsed && layerParsed.type === "trace" && layerParsed.source.kind === "route") {
+            resolvedTraceLines = [layerParsed.source.coordinates.map((c) => [c[0], c[1]])];
+          }
+        } else if (rawSource && rawSource.kind === "geojson") {
+          const rawPath = rawSource.path;
+          if (typeof rawPath === "string" && rawPath.length > 0 && !rawPath.includes("://")) {
+            const geoRes = loadTraceGeoJson(rawPath, options?.scenePath);
+            if (!geoRes.ok) {
+              errors.push(
+                makeIssue(
+                  "GEOJSON_INVALID",
+                  geoRes.message,
+                  [...layerPath, "source", "path"],
+                  geoRes.hint,
+                ),
+              );
+            } else {
+              resolvedTraceLines = geoRes.lines;
+            }
+          }
+        }
+
+        if (layerParsed && layerParsed.type === "trace" && resolvedTraceLines !== null) {
+          const strokeParsed = parseHexColor(
+            layerParsed.stroke?.color ?? themeTraceDefaults.color,
+          );
+          const strokeWidth = layerParsed.stroke?.width ?? themeTraceDefaults.width;
+          const drawDuration =
+            layerParsed.drawDuration ?? layerParsed.window.end - layerParsed.window.start;
+
+          const resolvedLayer: ResolvedTraceLayer = {
+            type: "trace",
+            id: layerParsed.id,
+            window: { ...layerParsed.window },
+            drawDuration,
+            easing: layerParsed.easing,
+            fadeOut: layerParsed.fadeOut,
+            sourceKind: layerParsed.source.kind,
+            ...(traceRegionCode ? { regionCode: traceRegionCode } : {}),
+            stroke: {
+              color: strokeParsed.rgb,
+              baseOpacity: themeTraceDefaults.opacity * strokeParsed.alpha,
+              width: strokeWidth,
+            },
+            geometry: precomputeTraceLines(resolvedTraceLines),
+          };
+          resolvedLayers.push(resolvedLayer);
+          resolvedTraceLayers.push(resolvedLayer);
+        }
+      } else if (rawType === "callout") {
+        // Resolve region anchor even if another field on callout (e.g. title) failed
+        const rawAnchor = isPlainObject(rawLayer.anchor) ? rawLayer.anchor : null;
+        let resolvedAnchorRegion: RegionMetadata | null = null;
+
+        if (rawAnchor && "region" in rawAnchor) {
+          const refCheck = RegionRef.safeParse(rawAnchor.region);
+          if (refCheck.success) {
+            const r = resolveRegionRef(refCheck.data as RegionRefType, index, { allowAliases });
+            if (!r.ok) {
+              errors.push(
+                makeIssue(r.code, r.message, [...layerPath, "anchor", "region"], r.hint),
+              );
+            } else {
+              recordResolved(r.refLabel, r.region);
+              resolvedAnchorRegion = r.region;
+            }
+          }
+        }
+
+        if (layerParsed && layerParsed.type === "callout") {
+          let anchorCoords: [number, number] | null = null;
+          let regionCode: string | undefined;
+          let anchorMode: "centroid" | "labelPoint" | undefined;
+
+          if ("lngLat" in layerParsed.anchor) {
+            anchorCoords = [layerParsed.anchor.lngLat[0], layerParsed.anchor.lngLat[1]];
+          } else if (resolvedAnchorRegion) {
+            anchorMode = layerParsed.anchor.at;
+            const pt =
+              anchorMode === "centroid"
+                ? resolvedAnchorRegion.centroid
+                : resolvedAnchorRegion.labelPoint;
+            anchorCoords = [pt[0], pt[1]];
+            regionCode = resolvedAnchorRegion.adm0A3;
+
+            // Suppress basemap label for entire scene when callout has a positive visibility window
+            if (
+              layerParsed.window.end > layerParsed.window.start &&
+              !seenCalloutRegionCodes.has(regionCode)
+            ) {
+              seenCalloutRegionCodes.add(regionCode);
+              calloutRegionCodes.push(regionCode);
+            }
+          }
+
+          if (anchorCoords) {
+            const resolvedLayer: ResolvedCalloutLayer = {
+              type: "callout",
+              id: layerParsed.id,
+              window: { ...layerParsed.window },
+              anchor: anchorCoords,
+              ...(regionCode ? { regionCode } : {}),
+              ...(anchorMode ? { anchorMode } : {}),
+              title: layerParsed.title,
+              ...(layerParsed.subtitle !== undefined ? { subtitle: layerParsed.subtitle } : {}),
+              placement: layerParsed.placement,
+              fadeIn: layerParsed.fadeIn,
+              fadeOut: layerParsed.fadeOut,
+            };
+            resolvedLayers.push(resolvedLayer);
+            resolvedCalloutLayers.push(resolvedLayer);
+          }
         }
       } else if (rawType === "inset") {
         const rawFrame = isPlainObject(rawLayer.frame) ? rawLayer.frame : null;
@@ -955,6 +1187,18 @@ export function validateScene(
             }
           }
         }
+        if (Array.isArray(rawLayer.regions)) {
+          for (let rIdx = 0; rIdx < rawLayer.regions.length; rIdx++) {
+            const refCheck = RegionRef.safeParse(rawLayer.regions[rIdx]);
+            if (!refCheck.success) continue;
+            const r = resolveRegionRef(refCheck.data as RegionRefType, index, { allowAliases });
+            if (!r.ok) {
+              errors.push(makeIssue(r.code, r.message, [...layerPath, "regions", rIdx], r.hint));
+            } else {
+              recordResolved(r.refLabel, r.region);
+            }
+          }
+        }
         if (Array.isArray(rawLayer.traces)) {
           const seenTraceIds = new Set<string>();
           rawLayer.traces.forEach((tr, tIdx) => {
@@ -977,7 +1221,7 @@ export function validateScene(
     }
   }
 
-  // 5. Tiles & bundled assets validation (M1: BASEMAP_UNSUPPORTED; L3: bundled fonts/glyphs on disk)
+  // 5. Tiles & bundled assets validation (BASEMAP_UNSUPPORTED until M3; L3: bundled fonts/glyphs on disk)
   const tilesRes = TilesSchema.safeParse(rawInput.tiles);
   let basemapKind: BasemapKind =
     canvasValid?.background === "transparent" ? "none" : "bundled-natural-earth";
@@ -991,9 +1235,9 @@ export function validateScene(
       errors.push(
         makeIssue(
           "BASEMAP_UNSUPPORTED",
-          `Local PMTiles basemap ("tiles.basemap") is not implemented in Milestone 1 (lands in Milestone 3 with automatic © OpenStreetMap attribution).`,
+          `Local PMTiles basemap ("tiles.basemap") is not implemented in this milestone build (lands in Milestone 3 with automatic © OpenStreetMap attribution).`,
           ["tiles", "basemap"],
-          'Omit "tiles" in Milestone 1 to use the bundled Natural Earth editorial basemap (or basemap-free transparent overlay).',
+          'Omit "tiles" to use the bundled Natural Earth editorial basemap (or basemap-free transparent overlay).',
         ),
       );
     } else {
@@ -1048,7 +1292,10 @@ export function validateScene(
   // L3: Verify required local bundled fonts, glyphs, and basemap files exist on disk during validate
   if (checkAssetsOnDisk && basemapKind !== "pmtiles") {
     const assetsDir = options?.bundledAssetsDir ?? getBundledAssetPaths().assetsDir;
-    const missingBundled = checkBundledAssetsExist(assetsDir, basemapKind === "bundled-natural-earth");
+    const missingBundled = checkBundledAssetsExist(
+      assetsDir,
+      basemapKind === "bundled-natural-earth",
+    );
     if (missingBundled.length > 0) {
       errors.push(
         makeIssue(
@@ -1101,6 +1348,10 @@ export function validateScene(
       keyframes: resolvedKeyframes,
     },
     layers: resolvedLayers,
+    regionLayers: resolvedRegionLayers,
+    traceLayers: resolvedTraceLayers,
+    calloutLayers: resolvedCalloutLayers,
+    calloutRegionCodes,
     resolvedRegions,
   };
 

@@ -1,3 +1,7 @@
+import type { SceneV0Type } from "@terrastudio/core";
+
+export type ThemeId = SceneV0Type["theme"];
+
 interface Paint {
   color: string;
   opacity: number;
@@ -9,7 +13,7 @@ interface Stroke extends Paint {
 
 /** Screen-space tokens from docs/editorial-visual-spec.md, in output pixels. */
 export interface ThemeTokens {
-  id: string;
+  id: ThemeId;
   water: string;
   land: string;
   boundary: Stroke;

@@ -34,6 +34,58 @@ const VERSATILES_NOTO_URL =
 const NOTO_SEMIBOLD_TTF_URL =
   "https://raw.githubusercontent.com/notofonts/notofonts.github.io/main/fonts/NotoSans/hinted/ttf/NotoSans-SemiBold.ttf";
 
+const NOTO_UNICODE_RANGES: Record<"latin" | "latin-ext", string> = {
+  latin:
+    "U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD",
+  "latin-ext":
+    "U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF",
+};
+
+/**
+ * Curated exact English aliases keyed by Natural Earth ADM0_A3.
+ * Shared aliases (e.g. "Congo" on COD & COG, "Korea" on KOR & PRK, "Virgin Islands" on VGB & VIR)
+ * intentionally produce deterministic REGION_AMBIGUOUS errors with candidate codes.
+ */
+const MAINTAINED_ALIASES: Record<string, readonly string[]> = {
+  ARE: ["UAE", "U.A.E.", "United Arab Emirates"],
+  CHN: ["China", "PRC", "People's Republic of China"],
+  CIV: ["Ivory Coast", "Côte d'Ivoire", "Cote d'Ivoire"],
+  COD: ["DRC", "DR Congo", "Democratic Republic of the Congo", "Congo-Kinshasa", "Congo"],
+  COG: ["Republic of the Congo", "Congo-Brazzaville", "Congo"],
+  CPV: ["Cape Verde", "Cabo Verde"],
+  CYN: ["Northern Cyprus", "N. Cyprus", "Turkish Republic of Northern Cyprus", "TRNC"],
+  CYP: ["Cyprus", "Republic of Cyprus"],
+  CZE: ["Czech Republic", "Czechia"],
+  DEU: ["Germany", "Federal Republic of Germany"],
+  EGY: ["Egypt", "Arab Republic of Egypt"],
+  FRA: ["France", "French Republic"],
+  GBR: ["UK", "U.K.", "United Kingdom", "Great Britain", "Britain"],
+  IRN: ["Iran", "Islamic Republic of Iran"],
+  KOR: ["South Korea", "Republic of Korea", "Korea"],
+  KOS: ["Kosovo", "Republic of Kosovo"],
+  LAO: ["Laos", "Lao PDR"],
+  MKD: ["North Macedonia", "Macedonia"],
+  MMR: ["Myanmar", "Burma"],
+  NLD: ["Netherlands", "Holland", "The Netherlands"],
+  NOR: ["Norway", "Kingdom of Norway"],
+  PRK: ["North Korea", "Democratic People's Republic of Korea", "Korea"],
+  PSE: ["Palestine", "State of Palestine"],
+  RUS: ["Russia", "Russian Federation"],
+  SAU: ["Saudi Arabia", "KSA"],
+  SOL: ["Somaliland", "Republic of Somaliland"],
+  SWZ: ["Eswatini", "Swaziland"],
+  SYR: ["Syria", "Syrian Arab Republic"],
+  TLS: ["East Timor", "Timor-Leste"],
+  TUR: ["Turkey", "Türkiye", "Turkiye", "Republic of Türkiye", "Republic of Turkey"],
+  TWN: ["Taiwan", "Republic of China"],
+  USA: ["United States", "United States of America", "U.S.", "U.S.A."],
+  VAT: ["Vatican", "Vatican City", "Holy See"],
+  VGB: ["British Virgin Islands", "Virgin Islands"],
+  VIR: ["US Virgin Islands", "U.S. Virgin Islands", "Virgin Islands"],
+  VNM: ["Vietnam", "Viet Nam"],
+  ZAF: ["South Africa", "Republic of South Africa"],
+};
+
 function isValidIso(val: unknown, len: 2 | 3): val is string {
   if (typeof val !== "string") return false;
   const trimmed = val.trim().toUpperCase();
@@ -158,7 +210,7 @@ async function copyNotoSansFonts(): Promise<void> {
   }
 
   const weights = [500, 600, 700] as const;
-  const subsets = ["latin", "latin-ext"] as const;
+  const subsets = ["latin-ext", "latin"] as const;
   const cssBlocks: string[] = [];
 
   for (const weight of weights) {
@@ -171,7 +223,7 @@ async function copyNotoSansFonts(): Promise<void> {
       const destPath = path.join(FONTS_DIR, srcName);
       fs.copyFileSync(srcPath, destPath);
       cssBlocks.push(
-        `@font-face {\n  font-family: "Noto Sans";\n  font-style: normal;\n  font-weight: ${weight};\n  font-display: block;\n  src: url("./${srcName}") format("woff2");\n}`,
+        `/* noto-sans-${subset}-${weight}-normal */\n@font-face {\n  font-family: "Noto Sans";\n  font-style: normal;\n  font-weight: ${weight};\n  font-display: block;\n  src: url("./${srcName}") format("woff2");\n  unicode-range: ${NOTO_UNICODE_RANGES[subset]};\n}`,
       );
     }
   }
@@ -375,6 +427,24 @@ async function main(): Promise<void> {
         ? p.FORMAL_EN.trim()
         : null;
 
+    // Collect exact English aliases (NAME, NAME_LONG, FORMAL_EN, ADMIN + curated maintained aliases)
+    const aliasSet = new Map<string, string>();
+    const addAlias = (val: unknown) => {
+      if (typeof val !== "string") return;
+      const trimmed = val.trim();
+      if (trimmed.length === 0) return;
+      const key = trimmed.toUpperCase();
+      if (!aliasSet.has(key)) aliasSet.set(key, trimmed);
+    };
+    addAlias(name);
+    addAlias(p.NAME_LONG);
+    addAlias(formalName);
+    addAlias(p.ADMIN);
+    for (const extra of MAINTAINED_ALIASES[adm0A3] ?? []) {
+      addAlias(extra);
+    }
+    const aliases = [...aliasSet.values()];
+
     const { bbox, crossesAntimeridian } = computeBboxAndAntimeridian(qFeat.geometry);
     const { labelPoint, centroid } = verifyAndFixInteriorPoints(
       qFeat.geometry,
@@ -396,6 +466,7 @@ async function main(): Promise<void> {
       isoA3,
       name,
       formalName,
+      aliases,
       bbox,
       crossesAntimeridian,
       labelPoint,

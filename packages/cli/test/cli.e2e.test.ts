@@ -50,15 +50,13 @@ describe("@terrastudio/cli validate & argument contracts", () => {
     expect(json.basemap).toEqual({ kind: "bundled-natural-earth", attributionRequired: false });
   });
 
-  it("rejects fixtures/cyprus-full.scene.json in M1 with exact 3 LAYER_TYPE_UNSUPPORTED errors", async () => {
+  it("rejects fixtures/cyprus-full.scene.json in M2 with ONLY LAYER_TYPE_UNSUPPORTED@layers[3]", async () => {
     const { io, out } = captureIo();
     const code = await runCli(["validate", CYPRUS_FULL_PATH, "--json"], io);
     expect(code).toBe(1);
     const json = JSON.parse(out.join("\n"));
     expect(json.ok).toBe(false);
     expect(json.errors.map((e: { code: string; path: string }) => `${e.code}@${e.path}`)).toEqual([
-      "LAYER_TYPE_UNSUPPORTED@layers[1]",
-      "LAYER_TYPE_UNSUPPORTED@layers[2]",
       "LAYER_TYPE_UNSUPPORTED@layers[3]",
     ]);
   });
@@ -154,7 +152,7 @@ describe("@terrastudio/cli Milestone 1 E2E capture verification", () => {
       ).rejects.toSatisfy((err: unknown) => err instanceof TerraStudioError && err.code === "RESOURCE_LOAD_FAILED");
       expect(fs.readdirSync(dir404)).toEqual([]);
 
-      // 2. Injected HTTP 500 on required local Noto Sans font
+      // 2. Injected HTTP 500 on required local Noto Sans font (including latin-ext L5)
       const dir500 = makeTempDir("ts-500-");
       await expect(
         runSnapshot({
@@ -162,7 +160,7 @@ describe("@terrastudio/cli Milestone 1 E2E capture verification", () => {
           timestamps: ts,
           outDir: dir500,
           glPolicy: "swiftshader",
-          faultInjector: (p) => (p.endsWith("noto-sans-latin-500-normal.woff2") ? { status: 500 } : null),
+          faultInjector: (p) => (p.endsWith("noto-sans-latin-ext-700-normal.woff2") ? { status: 500 } : null),
         }),
       ).rejects.toSatisfy((err: unknown) => err instanceof TerraStudioError && err.code === "RESOURCE_LOAD_FAILED");
       expect(fs.readdirSync(dir500)).toEqual([]);
