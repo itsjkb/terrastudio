@@ -1,0 +1,30 @@
+{
+  "name": "@terrastudio/data",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "build:data": "tsx scripts/build-data.ts"
+  },
+  "dependencies": {
+    "@types/geojson": "^7946.0.16",
+    "@types/topojson-client": "^3.1.5",
+    "@types/topojson-specification": "^1.0.5",
+    "topojson-client": "^3.1.0"
+  },
+  "devDependencies": {
+    "@fontsource/noto-sans": "^5.2.5",
+    "@mapka/font-sdf": "0.6.1",
+    "polylabel": "^2.0.1",
+    "topojson-server": "^3.0.1"
+  }
+}

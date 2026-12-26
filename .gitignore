@@ -1,0 +1,8 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.cache/
+qa/
+out/
+.DS_Store
+packages/data/.raw/

@@ -4,7 +4,7 @@
 
 TerraStudio is a declarative motion-graphics layer for editorial maps: camera keyframes, country and region highlights with dimmed surroundings, traced borders and routes, callout pins, and insets. Scenes are files. Time is a clock you can seek. Output is a video or a transparent overlay you can drop into Remotion, HyperFrames, DaVinci Resolve, or an agent pipeline.
 
-**Status: pre-release.** This repository currently holds the locked v0 architecture and visual specifications. There is no published npm package, CLI binary, or installable release yet.
+**Status: Milestone 1 vertical slice (pre-release).** The npm workspaces monorepo (`@terrastudio/core`, `@terrastudio/driver`, `@terrastudio/cli`, `@terrastudio/data`) implements Milestone 1 (`validate` and `snapshot` for `editorial-dark` camera + `regionHighlight` scenes). Milestones 2–4 (`trace`, `callout`, `inset`, `render`, PMTiles, adapters) are specified and planned next.
 
 The full architecture contract lives in [`docs/v0-spec.md`](docs/v0-spec.md), and concrete editorial palettes, typography, safe areas, and motion tokens live in [`docs/editorial-visual-spec.md`](docs/editorial-visual-spec.md).
 
@@ -103,19 +103,29 @@ The complete 10-second 9:16 worked example, including the inset, is in the [v0 s
 
 ## CLI workflow
 
-The intended commands, still unimplemented:
+Available now in Milestone 1 (`validate`, `snapshot`):
 
 ```text
-terrastudio validate scene.scene.json --json
-terrastudio snapshot scene.scene.json --at 0,2.5,5.5,7,9.5,10 --out ./qa --json
+npm install
+npx playwright install chromium
+npm run build
+
+node packages/cli/dist/bin.js validate fixtures/cyprus-m1.scene.json --json
+node packages/cli/dist/bin.js snapshot fixtures/cyprus-m1.scene.json --at 0,2.5,2.65,10 --out ./qa --json
+```
+
+Planned for Milestone 2–3 (`--keyframes`, `render`):
+
+```text
+terrastudio snapshot scene.scene.json --keyframes --out ./qa --json
 terrastudio render   scene.scene.json --out ./out/cyprus.mp4 --json
 ```
 
-| Command | Role |
-| --- | --- |
-| `validate` | Schema, times, ISO/alias resolve, optional local tiles and coverage on disk. No browser. |
-| `snapshot` | Seek to given times, settle, write PNG stills for QA. |
-| `render` | Seek every frame, settle, encode MP4 or a transparent overlay via system `ffmpeg`. |
+| Command | Status | Role |
+| --- | --- | --- |
+| `validate` | **Milestone 1 (implemented)** | Schema, times, ISO/ADM0_A3 resolve, bundled Natural Earth base / basemap-free transparent overlay & local fonts/glyphs on disk (rejects `tiles.basemap` with `BASEMAP_UNSUPPORTED` until Milestone 3 adds local Protomaps PMTiles + auto OSM attribution). No browser. |
+| `snapshot` | **Milestone 1 (implemented)** | Seek to `--at` times, settle, verify camera pose & resources, write PNG stills + `snapshot.json`. |
+| `render` | Planned (Milestone 3) | Seek every frame, settle, encode MP4 or a transparent overlay via system `ffmpeg`. |
 
 `--json` writes a single structured object to stdout so agents can drive the loop: validate, snapshot keyframes, inspect, then render.
 
@@ -167,11 +177,16 @@ Locked engineering decisions (WebGL/checksums, two-tier basemap + transparent ov
 
 | Path | Contents |
 | --- | --- |
+| [`packages/data`](packages/data) | `@terrastudio/data`: Natural Earth 1:10m Admin-0 `5.1.1` TopoJSON, metadata index, bundled basemap, local Noto Sans fonts & glyphs |
+| [`packages/core`](packages/core) | `@terrastudio/core`: strict `§6.1` Zod schema, region resolver, viewport-aware `look.fit` math, pure `ClockCore` |
+| [`packages/driver`](packages/driver) | `@terrastudio/driver`: `editorial-dark` theme tokens, MapLibre `5.24.2` style builder, headless capture driver |
+| [`packages/cli`](packages/cli) | `@terrastudio/cli`: `terrastudio` CLI (`validate`, `snapshot`), loopback server, Playwright capture |
+| [`fixtures`](fixtures) | Milestone 1 (`cyprus-m1.scene.json`) and full `§6.9` (`cyprus-full.scene.json`) scene fixtures |
 | [`docs/v0-spec.md`](docs/v0-spec.md) | v0 architecture specification and locked engineering decisions |
 | [`docs/editorial-visual-spec.md`](docs/editorial-visual-spec.md) | Editorial 2D palettes, typography, safe areas, motion grammar, and visual QA |
 | [`LICENSE`](LICENSE) | MIT |
 
-There is nothing to install yet. When Milestone 1 lands, this README will gain real setup steps.
+Run the full test suite (unit + headless MapLibre E2E) with `npm test`.
 
 ---
 
